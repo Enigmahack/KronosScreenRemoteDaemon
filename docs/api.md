@@ -33,7 +33,7 @@
 | UDP | 7372 | No | LAN discovery |
 | TCP | 9875 | No | MIDI bridge; hub mode, up to 8 clients, no auth required; see [Section 8](#8-midi-bridge---port-9875) |
 
-The daemon binds the stream and control ports to the first usable LAN IPv4 address it finds (skipping loopback and link-local). If no LAN interface is up, it waits and retries every 5 seconds. The UDP discovery socket always binds to `INADDR_ANY`.
+The daemon binds the stream and control ports to the first usable LAN IPv4 address it finds (skipping loopback; a link-local 169.254.x.x address is used only when no other address is available, e.g. a direct cable to a host with no DHCP). If no LAN interface is up, it waits and retries every 5 seconds. The UDP discovery socket always binds to `INADDR_ANY`.
 
 The daemon accepts only **one stream client at a time**. A new stream connection replaces the existing one.
 

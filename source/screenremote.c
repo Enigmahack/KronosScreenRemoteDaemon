@@ -171,7 +171,7 @@
 #define KBD_EV_KEY  1
 
 /*  Version */
-#define SCREENREMOTE_VERSION "3.1.2"
+#define SCREENREMOTE_VERSION "3.1.3"
 #ifndef BUILD_ID
 #define BUILD_ID "dev"
 #endif
@@ -1523,11 +1523,14 @@ static int network_ok(void)
     return find_lan_ip() != INADDR_ANY;
 }
 
-/* Returns the first usable LAN IPv4 address in network byte order, or INADDR_ANY. */
+/* Returns the first usable LAN IPv4 address in network byte order, or INADDR_ANY.
+ * A non-link-local address always wins; a link-local (169.254/16) address is used
+ * only when nothing else is available, so a direct cable to a host with no DHCP
+ * still works. */
 static uint32_t find_lan_ip(void)
 {
     struct ifaddrs *ifa, *p;
-    uint32_t found = INADDR_ANY;
+    uint32_t found = INADDR_ANY, link_local = INADDR_ANY;
     if (getifaddrs(&ifa) < 0) return INADDR_ANY;
     for (p = ifa; p; p = p->ifa_next) {
         struct sockaddr_in *sin;
@@ -1536,12 +1539,15 @@ static uint32_t find_lan_ip(void)
         sin = (struct sockaddr_in *)p->ifa_addr;
         a   = ntohl(sin->sin_addr.s_addr);
         if ((a >> 24) == 127)    continue;
-        if ((a >> 16) == 0xA9FE) continue;
+        if ((a >> 16) == 0xA9FE) {
+            if (link_local == INADDR_ANY) link_local = sin->sin_addr.s_addr;
+            continue;
+        }
         found = sin->sin_addr.s_addr;   /* already network byte order */
         break;
     }
     freeifaddrs(ifa);
-    return found;
+    return found != INADDR_ANY ? found : link_local;
 }
 
 /* Config */
