@@ -10,7 +10,9 @@
  * meant to be insmod'd by hand):
  *   insmod mode_page_hook.ko target=0x<VA>
  *     (grep HandleSwitchEventE14eSTGButtonCodeb /proc/kallsyms)
- *   cat /proc/.mode_page_hook   -> "INSTALLED=1 MODE_LIT=0|1 PAGE_LIT=0|1\n"
+ *   cat /proc/.mode_page_hook   -> "INSTALLED=1 TARGET=0x<addr> TOTAL_CALLS=<n> MODE_LIT=<n> PAGE_LIT=<n> MODE_PRESSES=<n> PAGE_PRESSES=<n>\nOK\n"
+ *                                   (MODE_LIT/PAGE_LIT are press-count parity; the daemon ignores them
+ *                                   and detects the LEDs from the on-screen popup instead)
  *   rmmod mode_page_hook         - restores the original bytes; not done by
  *                                  the daemon in normal operation, this
  *                                  stays loaded for the life of the process

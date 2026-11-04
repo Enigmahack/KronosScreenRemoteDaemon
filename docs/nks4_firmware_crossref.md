@@ -46,8 +46,9 @@ Cross-reading it against `btn_table[]` in `source/screenremote.c`:
   - Sampling Start/Stop → separate `"Sampling Green"` / `"Sampling Rec"` LED entries
   - Seq Start/Stop → separate `"Seq Green"` / `"Seq Red"` LED entries
 
-  This daemon has no LED-state introspection today (`STATE`/`SYSINFO` don't expose
-  it), so this is forward-looking: if LED read-back is ever added, these two buttons
+  On Kronos this daemon has no LED-state introspection (`STATE`/`SYSINFO` don't expose
+  it); on Nautilus only `MODE_LIT`/`PAGE_LIT` exist (3.1.0+, `STATE`), covering just the
+  MODE and PAGE buttons. For every other LED this is forward-looking: if LED read-back is ever added, these two buttons
   need a 2-bit (or tri-state incl. off) LED representation, not a boolean.
 - **Possible gap, unconfirmed:** the firmware's table has five separate LED entries
   for KARMA module selection (`KARMA Module All/A/B/C/D`), while `btn_table[]` has

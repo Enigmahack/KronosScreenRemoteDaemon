@@ -68,6 +68,7 @@ tools/diagnostic_modules/chord_probe_module/
 docs/vm_environment.md
 tools/__pycache__/
 tools/*.py
+!tools/gen_architecture.py
 
 # Local-only test tooling and repo attributes - intentionally untracked.
 # The kernel-safety kit and the network fuzzer are bench/VM instruments that

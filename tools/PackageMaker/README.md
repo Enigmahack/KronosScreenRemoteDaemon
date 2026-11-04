@@ -20,7 +20,10 @@ Python 3.6 or later. No third-party packages — standard library only.
 | `build_auto.py` | Non-interactive one-shot builder for ScreenRemote. |
 | `sign_package.py` | Standalone signature generator. Re-sign or verify any package's scripts. |
 | `runPackageBuilder.bat` | Windows launcher — runs `build_package.py`. |
-| `payload/` | Your files, organised under the `mnt/` prefix (see below). Not committed — project-specific. |
+| `payload/` | Build dependencies and your files, organised under the `mnt/` prefix (see below). `payload/DisplayUpdaterMessage/` and `payload/md5sum/` are committed; only `payload/mnt/korg/rw/` (your files) is gitignored. |
+| `payload_root/` | Committed binaries for the DevRoot package: busybox, dropbear, dropbearkey, scp, nano, e2fsck. |
+| `build_root.py` | DevRoot (rooting) package builder - see `README_DevRoot.md`. |
+| `kronos_doctor.sh` / `kronos_boot_doctor.sh` | Boot diagnosis, repair, fsck and (un)root helpers run from the KronosRescue live USB. |
 | `dist/` | Output packages. Each build produces output here. Not committed. |
 
 ---
@@ -82,7 +85,7 @@ dropbear, SSH tools, OA.clonos.\*, clontab), ScreenRemote (daemon, logs, boot
 hooks), and extraction tool outputs. Restores grub.conf to the verified factory
 image. Boot-critical files are only removed after GRUB is confirmed safe.
 
-Prompts: **Version** only.
+Prompts: **Version**, then **Debug build?** (`Y` leaves the GRUB menu visible with `timeout=5` so a bad boot can be recovered from; default `N`).
 
 #### Option 2 — Package Deployment
 
@@ -95,7 +98,7 @@ both an installer and a matching uninstaller.
 | Version | Shown on the Kronos display, e.g. `1.1.0` |
 | Payload directory | Path to your `payload/` folder |
 | Add boot hook? | `Y` to auto-start at boot; `N` for file-delivery only |
-| Enable FTP boot logging? | `Y` to write daemon stdout/stderr to `/korg/rw/HD/` (FTP-accessible); defaults to `N` |
+| Debug build? | `Y` for a visible GRUB menu (`timeout=5`) plus install/boot diagnostics written to `/korg/rw/HD/` (FTP-accessible); only asked when a boot hook is added; defaults to `N` |
 
 Auto-detection runs on the payload and shows what boot and uninstall commands will
 be generated before you confirm.
@@ -112,7 +115,7 @@ ScreenRemote / PackageMaker hooks (`kronos_init`, `kronosmods_init`, grub
 `init=/korg/kronos_init`). Boot-critical files are only removed after GRUB is
 verified safe.
 
-Prompts: **Version** only.
+Prompts: **Version**, then **Debug build?** (`Y` leaves the GRUB menu visible with `timeout=5` so a bad boot can be recovered from; default `N`).
 
 #### Option 4 — Uninstaller
 
@@ -166,13 +169,13 @@ files under `mnt/korg/rw/` and derives commands automatically:
 
 | File pattern | Generated boot command | Generated uninstall command |
 |---|---|---|
-| `*.ko` | `insmod /korg/rw/... 2>/dev/null \|\| true` | `rmmod <name> 2>/dev/null \|\| true` |
-| No extension (any path) | `/korg/rw/... &` | `kill $(pidof <name>) 2>/dev/null \|\| true` |
+| `*.ko` | `insmod /korg/rw/... 2>/dev/null \|\| true` | none - only a comment line is emitted; the module is unloaded at reboot, not live-`rmmod`'d |
+| No extension (any path) | `pidof <name> > /dev/null 2>&1 \|\| /korg/rw/... &` (starts only if not already running) | `kill $(pidof <name>) 2>/dev/null \|\| true` |
 
 Files with a dot in their name (`.cfg`, `.txt`, `.so`, etc.) are treated as data — no
 boot command is generated for them.
 
-**Kernel modules — rooted vs non-rooted:** `insmod` and `rmmod` work correctly on a
+**Kernel modules — rooted vs non-rooted:** `insmod` works correctly on a
 rooted Kronos (Scenario 2). On a non-rooted Kronos (Scenarios 1 and 3) they are not
 available, so the generated commands will silently fail. If your payload includes a
 `.ko` and you need it to load on non-rooted units, your daemon must load it at startup

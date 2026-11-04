@@ -1,6 +1,6 @@
 # KronosScreenRemoteDaemon - API Reference
 
-**Applies to screenremote 3.0.2.** This document describes every network interface exposed by the `screenremote` daemon: the stream port, the control port, and the UDP discovery probe. All multi-byte integer fields are **little-endian** unless otherwise noted. Client-visible changes per release are listed in [Section 15](#15-changes-by-release); a client being written today should implement stream protocol **v3** ([3.0](#30-choosing-a-protocol-version), [4.5](#45-protocol-v3---native-pixel-stream-302)).
+**Applies to screenremote 3.1.3.** This document describes every network interface exposed by the `screenremote` daemon: the stream port, the control port, and the UDP discovery probe. All multi-byte integer fields are **little-endian** unless otherwise noted. Client-visible changes per release are listed in [Section 15](#15-changes-by-release); a client being written today should implement stream protocol **v3** ([3.0](#30-choosing-a-protocol-version), [4.5](#45-protocol-v3---native-pixel-stream-302)).
 
 ---
 
@@ -161,7 +161,7 @@ Offset  Size  Field
 | Code | Meaning |
 |------|---------|
 | `0x00` | OK (success path) |
-| `0x01` | Authentication failed (bad credentials, or account locked) |
+| `0x01` | Generic handshake rejection: failed authentication, bad magic, bad username/password lengths, an invalid stream-mode byte, or (pre-3.0.2 daemons) an unsupported version. The daemon has no account lockout and no auth rate limit - a client may retry immediately. |
 | `0x02` | User not found (no authentication backend recognised the username) |
 | `0x03` | `FORMAT_NEEDS_NEWER_VERSION` - the version was accepted but this hardware's pixel format cannot be carried in it (v2 hello on RGB565 hardware). Reconnect with `ver_max`. |
 | `0x04` | `VERSION_MISMATCH` - the hello's version byte is outside the range this daemon supports. |
@@ -714,7 +714,7 @@ Dump the full 256-entry RGB palette (the same table sent to stream clients at ha
 
 ```
 Request:  PALETTE\n
-Response: <768 hex chars>\n   (256 entries x 3 bytes RGB, no separators)
+Response: <1536 hex chars>\n   (256 entries x 3 bytes = 768 bytes RGB, two hex chars per byte, no separators)
 ```
 
 Byte `3*i`..`3*i+2` of the decoded response is the `(R, G, B)` triple for palette index `i` - the same layout and values as the 768-byte palette block in the stream handshake (Section 3.3).
@@ -759,7 +759,7 @@ Response: V=<n>\n
 
 ---
 
-**How detection works.** On pen-down (`TOUCH`'s implicit down, or `TOUCH_DOWN`), if `PADMAP_ON`, `(x, y)` falls inside a configured pad's box, AND `pad_play_active()` is true (see below), that pad's index is remembered and `PADCHORD <pad> <velocity>` fires immediately. On the matching pen-up, `PADCHORD <pad> 0` releases it unconditionally (not re-gated - if a chord was started, it always gets cleanly released even if the page/mode changed mid-hold). The underlying `TOUCH` event is still forwarded to Eva as normal either way - this is additive, not a replacement, since Eva's own touch handling is otherwise unaffected by any of this.
+**How detection works.** On pen-down (`TOUCH`'s implicit down, or `TOUCH_DOWN`), if `PADMAP_ON`, `(x, y)` falls inside a configured pad's box, AND the live gate passes - `on_pads_page()` (framebuffer fingerprint) && `enable_pad_play_on()` && !`chord_assign_on()` (toggle indicators, also framebuffer-sampled; see below) - that pad's index is remembered and `PADCHORD <pad> <velocity>` fires immediately. On the matching pen-up, `PADCHORD <pad> 0` releases it unconditionally (not re-gated - if a chord was started, it always gets cleanly released even if the page/mode changed mid-hold). The underlying `TOUCH` event is still forwarded to Eva as normal either way - this is additive, not a replacement, since Eva's own touch handling is otherwise unaffected by any of this.
 
 **Page/mode gating.** The Pads page has real modal state that changes what a tap even means: "Enable Pad Play" must be on for taps to produce sound at all, and while "Chord Assign" is active a tap instead *assigns* whatever chord is currently held on the keybed to that pad rather than playing it - firing `PADCHORD` in either wrong state would be surprising or actively disruptive.
 
@@ -1265,7 +1265,7 @@ Response: VER=<version> BUILD=<build_id>\n
 Example:
 
 ```
-VER=1.7.14 BUILD=20260702-1.7.14\n
+VER=3.1.3 BUILD=20261104-3.1.3\n
 ```
 
 `BUILD` is set at compile time from the date and version string.
@@ -1299,14 +1299,14 @@ Query which physical device family/model this daemon is running on.
 
 ```
 Request:  MODEL\n
-Response: FAMILY=<KRONOS|NAUTILUS> MODEL=<code> FB_BPP=<8|16> CPUS=<n> CORES=<n> THREADS=<n> STREAM_FMT=<INDEX8|RGB565LE> STREAM_GEOM=<w>x<h>\n
+Response: FAMILY=<KRONOS|NAUTILUS> MODEL=<code> FB_BPP=<8|16> BOARD=<name> PANEL_HWVER=<n> CPUS=<n> CORES=<n> THREADS=<n> STREAM_FMT=<INDEX8|RGB565LE> STREAM_GEOM=<w>x<h>\n
 ```
 
 Examples:
 
 ```
-FAMILY=KRONOS MODEL=KRONOS2 FB_BPP=8 CPUS=4 CORES=2 THREADS=2 STREAM_FMT=INDEX8 STREAM_GEOM=800x600\n
-FAMILY=NAUTILUS MODEL=NAUTILUS FB_BPP=16 CPUS=4 CORES=4 THREADS=1 STREAM_FMT=RGB565LE STREAM_GEOM=800x480\n
+FAMILY=KRONOS MODEL=KRONOS2 FB_BPP=8 BOARD=IMB-140D PANEL_HWVER=1 CPUS=4 CORES=2 THREADS=2 STREAM_FMT=INDEX8 STREAM_GEOM=800x600\n
+FAMILY=NAUTILUS MODEL=NAUTILUS FB_BPP=16 BOARD=IMB-140D PANEL_HWVER=2 CPUS=4 CORES=4 THREADS=1 STREAM_FMT=RGB565LE STREAM_GEOM=800x480\n
 ```
 
 | Field | Values | Description |
@@ -1442,7 +1442,7 @@ The stream is a **single generic MIDI-out feed**: it carries everything the Kron
 - **Bulk data dumps are captured** to any destination. A dump sent to **USB** streams at memory speed (~800 KB/s+); one sent to **DIN** arrives at 5-pin MIDI speed (~3.6 KB/s) - the same bytes, just slower off the wire. Either way it lands on this one stream with no size cap.
 - OA may still emit its own genuine copies of some messages (e.g. a program change echoed per active timbre). Those are real MIDI from the Kronos, not a capture artifact, and are passed through unchanged.
 
-*(Real-time footprint, since 1.9.2: this continuous tap accesses the codec's real-time-critical memory, so it depends on the daemon being pinned off the audio engine's CPU core - see "Ring buffer and backpressure" below. A `tap_shared=0` module option drops live-performance capture and reads the codec queues only inside a request-scoped dump window, for a minimal-footprint dump-only build; it is **not** the default.)*
+*(Real-time footprint, since 1.9.2: this continuous tap accesses the codec's real-time-critical memory, so it depends on the daemon being pinned off the audio engine's CPU core - see "Ring buffer and backpressure" below. The daemon always loads `midi_bridge.ko` with `tap_shared=1`. The module's own compiled-in default is 0; that `tap_shared=0` mode drops live-performance capture and reads the codec queues only inside a request-scoped dump window, for a minimal-footprint dump-only build, and is never selected by the daemon.)*
 
 **Migration note (pre-1.9.0):** early revisions captured per physical port and doubled every event, and this doc once told clients to deduplicate consecutive identical messages within ~5 ms. **That dedup logic must be removed** - treat every message as a distinct event.
 
@@ -1757,14 +1757,15 @@ Every authentication attempt (success or failure) is appended to `/korg/rw/scree
 
 - If any `write` on the stream socket fails, the client is dropped silently and the daemon returns to listening for new connections.
 - On client drop: `client_fd` is closed, shadow frame is invalidated, and the allowed control IP is cleared to zero - this **fails closed**, not open: with no IP set, every ownership-gated control command is rejected (see Section 5.2's read-only allowlist for the commands that remain reachable regardless).
+- **Write-stall drop policy.** The stream socket stays `O_NONBLOCK` for the whole session and every write is time-bounded: **1500 ms** for framebuffer payloads, **250 ms** for everything else. A client that cannot drain a frame is therefore dropped after 1.5 s of continuous backpressure. The frame budget is deliberately larger because a full 480 KB frame is ~190 ms of wire time at 20 Mbit/s, so a healthy Wi-Fi client must not be killed mid-frame. A client author should drain the socket continuously rather than pausing reads while decoding or rendering.
 - There is no keepalive or ping mechanism. A stale client is only detected when a write fails.
 - **v3 byte-rate cap is not an error condition.** When `stream_max_kbps` throttles a change-mode session the daemon just sends the next rect later; a pull-mode poll is answered as soon as the cap allows, never dropped. A client should not time out a pull reply in under a couple of seconds on Nautilus.
 
 ### Control port
 
-- Invalid command arguments return `ERR\n`; unrecognised command names return no response and the connection is closed (one-shot mode) or silently ignored (persistent mode).
+- Invalid command arguments **and unrecognised command names** both return a bare `ERR\n`, in one-shot and persistent mode alike. The reply is deliberately not a descriptive `ERR UNKNOWN_CMD`: clients key their read terminator on `OK\n`/`ERR\n`, and a silent drop would leave them blocked until their own timeout. A one-shot connection is closed after its reply; a persistent one stays open.
 - A persistent control connection that closes or errors is detected on the next `select` readable event; the daemon clears `ctrl_fd` and the CPU delta baseline (`g_si_prev_valid`) is reset.
-- **First line deadline (1.11.2).** A freshly-accepted control connection must complete its first newline-terminated line within **1 second of connecting** (wall-clock, `CLOCK_MONOTONIC`), checked before every byte read - independent of the older per-byte 200 ms `recv` timeout, which by itself did not bound a client trickling bytes slowly with no newline. A connection that doesn't finish its first line in time is closed with no response.
+- **First line deadline (1.11.2).** A freshly-accepted control connection must complete its first newline-terminated line within **1 second of connecting** (wall-clock, `CLOCK_MONOTONIC`), checked before every byte read - so a client trickling bytes slowly with no newline cannot hold a slot. Pending connections are parked on non-blocking slots (the read timeout, `SO_RCVTIMEO`, is explicitly zero) and consumed in bulk with `MSG_PEEK`; the 1 s deadline is the only bound. A connection that doesn't finish its first line in time is closed with no response.
 - **Reply send timeout (1.11.2).** The daemon sets a 2 second `SO_SNDTIMEO` on every accepted control connection. If a client stops reading and the daemon can't complete a `write()` (e.g. a large `REGION` response) within that window, the connection is closed. This timeout is not reset for a connection that upgrades to `CTRL_PERSIST` (only the read timeout is relaxed to blocking-free `O_NONBLOCK` for the persistent data path).
 - **Persistent-session ownership is re-validated continuously (1.11.2).** Previously a `CTRL_PERSIST` session's IP was checked once, at the moment `CTRL_PERSIST` was accepted; if a different stream client later took ownership (or the original client's stream connection dropped), the old persistent session kept being serviced until it happened to error out on its own. As of 1.11.2 the daemon re-checks the persistent session's owning IP against the current stream-client IP on every main-loop iteration and proactively closes it the moment they diverge - a client relying on a long-lived `CTRL_PERSIST` connection should treat an unexpected close as "ownership was superseded," not necessarily a network error, and reconnect only after re-authenticating on the stream port if it still wants control.
 - **Stuck-chord watchdog (1.11.2).** If `PADMAP_ON` bridging plays a chord via `TOUCH_DOWN` and the matching `TOUCH_UP` never arrives (client bug, or the client simply disconnects mid-hold), the daemon force-releases it (sends the chord's Note-Off) after **10 seconds** with no matching release - see Section 7's `PADMAP_OFF` note. A well-behaved client does not need to do anything differently; this is a safety backstop, not a new requirement.
@@ -1786,6 +1787,7 @@ Every authentication attempt (success or failure) is appended to `/korg/rw/scree
 | Maximum password length | 128 bytes | Enforced during handshake; buffer is zeroed after auth |
 | Maximum concurrent stream clients | 1 | New connection replaces existing client |
 | Maximum concurrent control connections | 1 persistent + transient one-shots | New CTRL_PERSIST replaces previous persistent session |
+| Maximum pending control connections (`CTRL_PEND_MAX`) | 8 | Connections whose first line is still incomplete. While all 8 slots are in use the daemon stops accepting on the control port (further connections wait in the kernel backlog) until one completes or hits the 1 s deadline |
 | Control line buffer | 8320 bytes | Persistent mode; lines longer than this are rejected with `ERR LINE_TOO_LONG\n` rather than silently truncated |
 | Control port first-line deadline | 1 second | Wall-clock, from accept to a complete newline-terminated line; see Section 13 (1.11.2) |
 | Control port reply send timeout | 2 seconds | `SO_SNDTIMEO`; see Section 13 (1.11.2) |
@@ -1796,8 +1798,9 @@ Every authentication attempt (success or failure) is appended to `/korg/rw/scree
 | v3 full-frame promotion | > 75% of the canvas dirty | Such an update is sent as the full rect `(0,0,w,h)` (3.0.2) |
 | v3 raw-rect threshold | <= 512 bytes | Rects this small are always `enc=0` (3.0.2) |
 | v3 rect header | 9 bytes | `enc(1) + x0,y0,w,h (4 x LE16)`; `len` includes it (3.0.2) |
-| Screensaver sample interval | 5 seconds | How often fb1 is sampled for change detection |
-| Screensaver sample points | 16 pixels | Evenly spaced across the framebuffer |
+| Screensaver sample interval (`SS_CHECK_S`) | 5 seconds | How often fb1 is sampled for change detection |
+| Screensaver digests | 16 horizontal bands | Each digest byte hashes a whole band of the visible framebuffer, so every pixel contributes to change detection (an earlier 16-lone-pixel scheme missed real changes) |
+| Screensaver default timeout (`SS_TIMEOUT_DEF`) | 300 seconds | Idle time before blanking; `0` disables; override with `screensaver_timeout` or `SS_TIMEOUT` |
 | PackBits RLE literal run max | 128 bytes | Standard PackBits limit |
 | PackBits RLE repeat run max | 128 repetitions | Standard PackBits limit |
 | fb0 poll for `/dev/fb1` at startup | 30 seconds | 300 x 100 ms; daemon exits if fb1 never appears |
@@ -1822,7 +1825,7 @@ Every authentication attempt (success or failure) is appended to `/korg/rw/scree
 | SysEx capture timeout | ~5 seconds | Initial 5 s recv timeout, then 1 s for trailing data |
 | MIDI bridge max clients | 8 | Connections beyond this are rejected with no response |
 | MIDI bridge SysEx stream chunk | 1024 bytes | SysEx is flushed to clients in <=1 KB chunks; large objects (e.g. a ~79 KB Set List) stream with no total size cap |
-| MIDI bridge output ring | 65536 bytes | Kernel lock-free single-producer/single-consumer ring; drops only on genuine overflow (unread data preserved); overflow byte count in `/proc/.midi_ports` as `ring_overflow_bytes` |
+| MIDI bridge output ring | 65536 bytes | Kernel ring buffer guarded by a spinlock (`ring_lock`, taken on every read at ~1 kHz in the default `tap_shared=1` mode) plus a mutex (`ring_io_mutex`) that serialises concurrent readers so they cannot corrupt the cursor; drops only on genuine overflow (unread data preserved); the overflow byte count is the `overflow` field of `/proc/.midi_ports` |
 | MIDI bridge client send buffer | 262144 bytes | `SO_SNDBUF` per client socket, so a stalled client can't drop a chunk mid-dump |
 | MIDI bridge inbound buffer | 4096 bytes | Per-write maximum for MIDI injection; split larger payloads across writes |
 | Touch calibration: `touch_x_offset` | 10 | Pixels added to x before ADC scaling |
@@ -1834,7 +1837,11 @@ Every authentication attempt (success or failure) is appended to `/korg/rw/scree
 
 ## 15. Changes by release
 
-Client-visible changes only. Internal changes are in the git history.
+Client-visible changes only. Internal changes are in the git history. This list covers 3.0.1 onward; earlier history (1.x-2.x: `BTN*`, `nks4_inject.ko`, the MIDI bridge rework, DAMPER/TEMPO ramp retargeting, `SM_POMMI_AUTO`, ...) is narrated in the relevant sections above and in the README's history sections.
+
+### 3.1.3
+
+- **Link-local binding**: stream and control now bind to a 169.254.x.x address when no other LAN address exists (direct cable to a host with no DHCP, or a self-assigned IP). A routable address is always preferred ([1](#1-ports-and-addressing)).
 
 ### 3.1.2
 
@@ -1845,6 +1852,13 @@ Client-visible changes only. Internal changes are in the git history.
 ### 3.1.1
 
 - **`STATE` `MODE_LIT`/`PAGE_LIT` (Nautilus)** are now detected from the MODE/PAGE popup on screen instead of counting button presses, so they no longer drift when a popup is closed by touch or a press is ignored. They are also reported when `mode_page_hook.ko` failed to load ([STATE](#state)).
+
+### 3.1.0
+
+- **`SYSINFO` temperature probes**: `TEMP<n>` now holds the *selected* probes (CPU first, implausible readings such as an unconnected 113-117 C input excluded); every raw input is exposed as `SENSOR<n>`, and `TEMP_CPU_SRC` names the probe `TEMP_CPU` came from ([SYSINFO](#sysinfo)).
+- **`SYSINFO` `RW2_*`** fields are omitted entirely unless a second SSD is really mounted on `/korg/rw2` (previously a single-SSD unit advertised a phantom second disk).
+- **`STATE` `MODE_LIT` / `PAGE_LIT`** (Nautilus only), the MODE and PAGE popup-button LED states ([STATE](#state)).
+- **Nautilus boot progress bar** is now composited during boot, as on Kronos ([Boot splash](#boot-splash)).
 
 ### 3.0.2
 

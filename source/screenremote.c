@@ -77,7 +77,7 @@
  *
  * UDP discovery port 7372 (fixed, never configurable):
  *   Client sends: "KSCR?" (5+ bytes)
- *   Daemon replies: "KSCR SP=<stream_port> CP=<ctrl_port> MIDI=<0|1> FAMILY=<KRONOS|NAUTILUS>\n"
+ *   Daemon replies: "KSCR SP=<stream_port> CP=<ctrl_port> MIDI=<0|1> FAMILY=<KRONOS|NAUTILUS> PROTO=3 FMT=<INDEX8|RGB565LE> GEOM=<w>x<h>\n"
  *
  * Access control: ctrl commands are only accepted from the authenticated stream client's IP.
  *   Control connections are rejected if no authenticated stream client is connected.
@@ -4553,7 +4553,7 @@ static int inject_touch(int type, int x, int y)
              * live-tested and disproved as a page/mode signal: it read 0
              * while a physical tap was actively producing sound. Still
              * reported via PADMAP_STATE for reference only. Fixed Velocity
-             * is read but not yet acted on - see docs/api.md's known gap.
+             * is honoured: when it is on, pad_hit_test() reports velocity 127.
              * Each condition recorded separately (not short-circuited) so
              * PADMAP_STATE can show exactly which one blocked a given tap. */
             g_last_gate_pads_page    = on_pads_page();

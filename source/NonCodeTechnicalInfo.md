@@ -112,7 +112,7 @@ These popup-toggle buttons don't exist on Kronos, which has discrete mode-select
 
 ### Hook Safety
 
-Uses the same locked `cmpxchg8b` single-instruction replacement strategy as nks4_inject.ko (see TechCodeManual §11). Replaces one whole 5-byte instruction at a fixed offset, refusing install if the first 11 bytes don't match or the function address isn't 8-byte aligned.
+Uses a locked `cmpxchg8b` single-instruction replacement strategy (see TechCodeManual §11; this is the only shipped module that patches OA `.text` - nks4_inject.ko does not). Replaces one whole 5-byte instruction at a fixed offset, refusing install if the first 11 bytes don't match or the function address isn't 8-byte aligned.
 
 ---
 
@@ -120,7 +120,7 @@ Uses the same locked `cmpxchg8b` single-instruction replacement strategy as nks4
 
 ### Automatic Generation
 
-Auto-generated from Eva's live framebuffer snapshot using `tools/extract_boot_splash.py`. Contains the 256-color RGB888 palette used for 8bpp palette-indexed framebuffers (Kronos family).
+The display palette table compiled into the daemon (it is an input, not generated output: `tools/extract_boot_splash.py` reads it as its reference lookup table via `load_daemon_palette()`). Contains the 256-color RGB888 palette used for 8bpp palette-indexed framebuffers (Kronos family).
 
 Not applicable to Nautilus (16bpp RGB565 truecolor) - the palette is shipped hardcoded for historical reasons but never used.
 
@@ -146,7 +146,7 @@ When pixel detection also can't decide, falls back to the last mode commanded by
 
 Detects MODE/PAGE button LED state by analyzing on-screen popup pixel patterns. The popups appear at fixed coordinates and use consistent colors; analysis watches for the popup frame and background to determine LED state in real-time.
 
-Updated once per frame when a change-mode v3 client is actively diffing, or on-demand via explicit REFRESH command.
+Recomputed when a dirty rectangle touches the popup region, when the `mode_page_hook` press count changes, or on a `STATE` request while no v3 change-mode client is diffing. An explicit `REFRESH` does **not** trigger it (REFRESH only invalidates the stream shadow frames).
 
 ---
 
@@ -186,7 +186,7 @@ Userspace bridge between screenremote's `/proc/.midi_ring` (kernel MIDI capture)
 
 ### Protocol
 
-Binary stream of MIDI bytes (no framing). Clients connect and read until EOF (server closes on daemon exit or MIDI device unload).
+Binary stream of MIDI bytes (no framing). Clients connect and read until they disconnect; the server drops a client only on its own write error, or exits on SIGINT/SIGTERM. `midi_tcp` opens `/proc/.midi_ring` once at startup: if the module is unavailable then, it keeps serving with no MIDI output for its whole life (it does not re-open).
 
 ---
 

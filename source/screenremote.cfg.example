@@ -5,7 +5,7 @@
 #
 # Lines beginning with # are comments and are ignored.
 # Recognised keys: stream_port, ctrl_port, screensaver_timeout, stream_max_kbps, stream_height,
-#   touch_x_offset, touch_x_range, touch_y_offset, touch_y_range
+#   cpu_affinity, touch_x_offset, touch_x_range, touch_y_offset, touch_y_range
 #
 # Default values are shown below (commented out).
 # Uncomment and change a line to override the default.

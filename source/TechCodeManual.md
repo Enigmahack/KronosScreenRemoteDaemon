@@ -34,11 +34,11 @@ v2 clients are refused on Nautilus hardware rather than fed the shadow byte as a
 
 ### Physical Mismatch on Nautilus
 
-Eva's touch handling converts ADC back to pixels in an 800x600 logical canvas on BOTH Kronos and Nautilus families (hardcoded `/800` and `/600` in Eva's `CEditor::CPanelIfcTask::OnTouchPanelEvent`). 
+Eva's touch handling converts ADC back to pixels in an 800x600 logical canvas on BOTH Kronos and Nautilus families (hardcoded `/800` and `/600` in Eva; `docs/api.md` section 7 (`TOUCH`) is the single place that names the Eva symbols for this). 
 
 Horizontally the Nautilus canvas reaches the physical panel 1:1, so horizontal calibration is Kronos-compatible.
 
-Vertically the Nautilus applies `KorgDisplayBilinearScalerSSE` that compresses the 800x600 canvas to PegRect{0,0,799,521}, shrinking a canvas row by ~522/600 before it reaches the physical display rows the daemon streams. The vertical constants absorb this compression ratio.
+Vertically the Nautilus applies `KorgDisplayBilinearScalerSSE` that compresses the 800x600 canvas to PegRect{0,0,799,521} (an inclusive rectangle, i.e. 522 rows), shrinking a canvas row by ~522/600 before it reaches the physical display rows the daemon streams. The vertical constants absorb this compression ratio.
 
 ### Calibration Constants
 
@@ -46,8 +46,9 @@ Both families share `NAUTILUS_TOUCH_X_RANGE=857, NAUTILUS_TOUCH_X_OFFSET=24`. Th
 
 The daemon computes ADC values as:
 ```c
-h_adc = (x - g_touch_x_offset) * 255 / g_touch_x_range
-v_adc = (y - g_touch_y_offset) * 255 / g_touch_y_range
+cx = x + g_touch_x_offset;   cy = y + g_touch_y_offset      // offset is ADDED
+h_adc = clamp(round(cx * 255 / g_touch_x_range), 0, 255)
+v_adc = clamp(round(cy * 255 / g_touch_y_range), 0, 255)
 ```
 
 Eva then scales these independently with its own margin pairs and spans (from `sm_aucTouchPanelMargin` in Global > Touch Panel Calibration).
@@ -59,6 +60,8 @@ Eva then scales these independently with its own margin pairs and spans (from `s
 ## 3. Frontend Injection Architecture (screenremote.c)
 
 ### Why Two Mechanisms
+
+`nks4_inject.ko` is the real path; `/dev/rtf5` is only a **degraded fallback** entered via `nks4_give_up()` when the module is permanently unavailable (it is retried for up to 120 s first).
 
 The daemon supports two injection paths:
 
@@ -102,9 +105,9 @@ OA registers exactly 2 out-ports (fixed at compile time), so each queue has stab
 
 An added reader participates in the ring's drop-on-full free-space calculation. A slow consumer could throttle OA's real output, so the drain is best-effort: when behind, we skip the cursor forward, dropping our copy instead of stalling OA.
 
-### Window-Based Polling
+### Window-Based Polling (`tap_shared=0` only - NOT the default)
 
-To avoid contention with the RT engine:
+The daemon loads `midi_bridge.ko` with `tap_shared=1`, i.e. continuous capture of the shared performance queues plus every per-port dump queue; contention with the RT engine is avoided by pinning the daemon and `midi_tcp` off the audio core and by deferring the module load until Eva's UI is up. The windowed mode below is the minimal-footprint, dump-only alternative selected with `tap_shared=0`:
 - Polling happens ONLY inside a window opened by a dump request (MidiInPortGeneric7Receive injection)
 - Window stays alive while reply bytes flow (`DRAIN_OPEN_MS=3000`, kept short for non-dump injections)
 - Outside the window, `tap_drain` touches no codec memory at all
@@ -141,18 +144,17 @@ To break the cycle permanently, create `/korg/rw/HD/_nomod` over FTP during a re
 
 ### MODEL Codes
 
-Within each family, `MODEL` is narrowed by CPU string from `/proc/cpuinfo`:
+Within each family, `MODEL` is derived **board-first**: the DMI board name is matched first, and the `/proc/cpuinfo` CPU string is only a fallback when the board is unrecognised (logged as `unrecognised board ..., fell back to CPU string`). If the board and CPU disagree the board wins (`MODEL CONFLICT`, logged).
 
-**KRONOS family:**
-- KRONOS1 (Atom D510)
-- KRONOSX (Atom D525)
-- KRONOS2 (Atom D2550)
-- KRONOS3 (Celeron J3160) — inferred conflict resolution, logged as uncertain
-- KRONOS_UNKNOWN (unrecognized CPU)
+| Board match | CPU fallback | Kronos family | Nautilus family |
+|---|---|---|---|
+| `D510` | Atom D510 | KRONOS1 | NAUTILUS_UNKNOWN |
+| `D525` | Atom D525 | KRONOSX | NAUTILUS_UNKNOWN |
+| `IMB-140` (IMB-140D) | Atom D2550 | KRONOS2 | NAUTILUS |
+| `3160` (N3160TM-ITX-K) | Celeron N3160/J3160 | KRONOS3 | NAUTILUS_AT |
+| none | none | KRONOS_UNKNOWN | NAUTILUS_UNKNOWN |
 
-**NAUTILUS family:**
-- NAUTILUS (recognized CPU)
-- NAUTILUS_UNKNOWN (unrecognized CPU) — inferred conflict resolution, logged as uncertain
+KRONOS2 is therefore keyed on the board, not on the CPU. `NAUTILUS_AT` is the Celeron-board Nautilus. See also `docs/api.md` section 11 (`MODEL`).
 
 These are static for the life of the process.
 
@@ -174,7 +176,7 @@ On Nautilus, the single USB2 NIC dongle shares the xHCI bus (and its IRQ core) w
 
 The daemon detects CPU topology (cores, threads, RTAI task cores) and pins itself and MIDI tasks to cores separate from RTAI real-time tasks, reducing contention.
 
-Override with `cpu_affinity=` in `screenremote.cfg` (bitmask, 0 = auto).
+Override with `cpu_affinity=` in `screenremote.cfg` (bitmask; must be greater than 0 - a value of 0 is ignored, so omit the key for auto).
 
 ---
 
@@ -207,7 +209,9 @@ On Kronos (PCIe NIC, separate TWI panel bus), the default is unlimited (0). This
 
 ---
 
-## 11. nks4_inject.ko Hooking Strategy
+## 11. mode_page_hook.ko Hooking Strategy
+
+> This section describes **`mode_page_hook.ko`** (Nautilus only), the only shipped module that patches OA `.text`. `nks4_inject.ko` has no hook, no trampoline and no `.text` write - it calls OA's `CSTGFrontPanel::Handle*` functions directly. (Earlier revisions of this manual attributed the hook to nks4_inject.)
 
 ### Why Trampolines Matter
 
