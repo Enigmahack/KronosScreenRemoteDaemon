@@ -22,8 +22,6 @@
  *   -s       don't daemonize
  */
 
-#define _GNU_SOURCE   /* for sched_setaffinity / CPU_SET */
-#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +40,10 @@
 #endif
 
 #define MAX_CLIENTS 8
+
+/* Drain cadence for non-SysEx MIDI out (see the main loop's adaptive timeout). */
+#define WARM_POLL_US 5000   /* 200 Hz */
+#define WARM_POLLS   60     /* ~0.3 s at WARM_POLL_US */
 
 static int debug = 0;
 static volatile int running = 1;
@@ -156,6 +158,9 @@ struct midi_parser {
     int      len;
     int      expected;
     int      in_sysex;
+    int      saw_sysex;       /* set whenever a SysEx byte is consumed; the main
+                               * loop clears it before each read to pick the
+                               * drain cadence (see fast_polls/warm_polls) */
     uint8_t  running_status;
 };
 
@@ -182,6 +187,7 @@ static void parser_feed(struct midi_parser *p, uint8_t b)
      * there is room for the F7 - the old 64 KB truncation that dropped it is gone. */
     if (b == 0xF7) {
         if (p->in_sysex) {
+            p->saw_sysex = 1;
             p->buf[p->len++] = b;
             if (debug) {
                 int j;
@@ -221,6 +227,7 @@ static void parser_feed(struct midi_parser *p, uint8_t b)
      * flush keeps in_sysex set and re-emits no F0/F7 - the client parser stays in
      * its SysEx state and reassembles the chunks into one message. */
     if (p->in_sysex) {
+        p->saw_sysex = 1;
         p->buf[p->len++] = b;
         if (p->len >= SYSEX_FLUSH_AT) {
             broadcast(p->buf, p->len);
@@ -233,6 +240,7 @@ static void parser_feed(struct midi_parser *p, uint8_t b)
     if (b & 0x80) {
         if (b == 0xF0) {
             p->in_sysex = 1;
+            p->saw_sysex = 1;
             p->len = 0;
             p->buf[p->len++] = b;
             p->running_status = 0;
@@ -304,15 +312,10 @@ int main(int argc, char *argv[]) {
     struct sockaddr_in addr;
     struct midi_out_reader midi_out;
 
-    /* Stay on core 0 (CPUs 0,1), off the Kronos RT/EVA/sample-loading core (2,3).
-     * Inherited from screenremote across fork+exec, but set it explicitly too. */
-    {
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        CPU_SET(0, &set);
-        CPU_SET(1, &set);
-        sched_setaffinity(0, sizeof(set), &set);
-    }
+    /* CPU placement is INHERITED from screenremote across fork+exec and must
+     * not be set here. screenremote's pick_cpu_affinity() derives the mask from
+     * the live RTAI task map; a fixed {0,1} is right on a Kronos but puts this
+     * poller on the OA control-task core (CPU0) on a Nautilus. */
     struct midi_parser parser;
     uint8_t buf[4096];
 
@@ -363,7 +366,8 @@ int main(int argc, char *argv[]) {
             port, midi_out.valid ? " (midi_ring)" : " (no MIDI out)", MAX_CLIENTS,
             SYSEX_FLUSH_AT);
 
-    int fast_polls = 0;   /* >0 = poll /proc/.midi_ring at 1 ms; re-armed on MIDI flow */
+    int fast_polls = 0;   /* >0 = poll /proc/.midi_ring at 1 ms; re-armed on SysEx flow */
+    int warm_polls = 0;   /* >0 = poll at WARM_POLL_US; re-armed on any other MIDI flow */
     while (running) {
         fd_set rfds;
         struct timeval tv;
@@ -382,13 +386,23 @@ int main(int argc, char *argv[]) {
          * makes this process wake 1000x/sec; on the Kronos's RTAI kernel that many
          * timer events through the RT interrupt pipeline starves the real-time audio
          * engine under load and freezes EVA (confirmed: killing this poller un-froze
-         * it).  So poll slowly (20 ms) when idle and only burst to 1 ms while MIDI is
-         * actually flowing - a dump keeps re-arming fast_polls, so it drains at full
-         * speed, then settles back to the low-impact idle rate.  Inbound client data
-         * (dump requests) wakes select() immediately regardless of the timeout. */
+         * it).  So poll slowly (20 ms) when idle and only burst to 1 ms while a
+         * SysEx dump is actually flowing - a dump keeps re-arming fast_polls, so it
+         * drains at full speed, then settles back to the low-impact idle rate.
+         * Inbound client data (dump requests) wakes select() immediately regardless
+         * of the timeout.
+         *
+         * Three tiers, not two.  screenremote loads midi_bridge with tap_shared=1
+         * and is itself a permanent client here, so ordinary performance traffic
+         * (notes, CC, bend) reaches this loop whenever someone plays.  Re-arming
+         * the 1 ms burst on ANY byte meant the poller ran at 1 kHz for as long as
+         * the keyboard was in use - the exact load described above.  Channel
+         * messages are a few bytes each and need neither the throughput nor the
+         * latency of a 1 MB/s dump, so they get the warm tier instead. */
         tv.tv_sec = 0;
-        if (fast_polls > 0) { tv.tv_usec = 1000; fast_polls--; }
-        else                  tv.tv_usec = 20000;
+        if (fast_polls > 0)      { tv.tv_usec = 1000;         fast_polls--; }
+        else if (warm_polls > 0) { tv.tv_usec = WARM_POLL_US; warm_polls--; }
+        else                       tv.tv_usec = 20000;
 
         int ret = select(maxfd + 1, &rfds, NULL, NULL, &tv);
         if (ret < 0) {
@@ -489,11 +503,19 @@ int main(int argc, char *argv[]) {
         if (num_clients > 0) {
             int n = read_midi_out(&midi_out, buf, sizeof(buf));
             int j;
+            parser.saw_sysex = 0;
             for (j = 0; j < n; j++)
                 parser_feed(&parser, buf[j]);
-            /* Any captured bytes = a dump/MIDI is flowing: stay at 1 ms for ~0.3 s
-             * past the last byte so the whole burst drains fast, then idle-slow. */
-            if (n > 0) fast_polls = 300;
+            /* SysEx in this read (or still open across it) = a dump is flowing:
+             * stay at 1 ms for ~0.3 s past the last byte so the whole burst drains
+             * fast.  Anything else is performance traffic: ~0.3 s at the warm
+             * rate.  Then idle-slow. */
+            if (n > 0) {
+                if (parser.saw_sysex || parser.in_sysex)
+                    fast_polls = 300;
+                else
+                    warm_polls = WARM_POLLS;
+            }
         }
     }
 

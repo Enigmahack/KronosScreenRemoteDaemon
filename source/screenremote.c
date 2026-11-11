@@ -171,7 +171,7 @@
 #define KBD_EV_KEY  1
 
 /*  Version */
-#define SCREENREMOTE_VERSION "3.1.3"
+#define SCREENREMOTE_VERSION "3.1.4"
 #ifndef BUILD_ID
 #define BUILD_ID "dev"
 #endif
@@ -7385,8 +7385,21 @@ static int write_boot_marker(void)
 static void dump_kmsg(void)
 {
     static char kbuf[131072];
+    static long last_n = -1;
+    static uint32_t last_hash;
+    uint32_t h = 2166136261u;   /* FNV-1a */
+    long i;
     long n = syscall(SYS_syslog, 3 /*READ_ALL*/, kbuf, (long)sizeof(kbuf));
     if (n <= 0) return;
+    /* Skip the write+fsync+rename when the ring is unchanged since the last
+     * snapshot THIS process wrote.  The drainer calls this every 150 ms; without
+     * the check a quiet ring still cost a full rewrite and journal commit each
+     * time, on the drive the synth streams samples from.  A changed ring always
+     * differs here (new bytes, or the same length with different content once
+     * it has wrapped), so no message is ever left unwritten. */
+    for (i = 0; i < n; i++)
+        h = (h ^ (uint8_t)kbuf[i]) * 16777619u;
+    if (n == last_n && h == last_hash) return;
     /* Write-then-rename so the live log is always a COMPLETE snapshot: if the box
      * freezes mid-write, BOOT_KMSG_LOG still holds the previous full snapshot
      * rather than a truncated one. */
@@ -7395,24 +7408,42 @@ static void dump_kmsg(void)
     if (write_all(fd, kbuf, (size_t)n) == 0) {
         fsync(fd);
         close(fd);
-        rename(BOOT_KMSG_LOG ".tmp", BOOT_KMSG_LOG);
+        if (rename(BOOT_KMSG_LOG ".tmp", BOOT_KMSG_LOG) == 0) {
+            last_n = n;
+            last_hash = h;
+        }
     } else {
         close(fd);
     }
 }
 
-/* Fork a child that keeps BOOT_KMSG_LOG current until the parent kills it.
- * Returns the child pid, or -1 on error. */
+/* Fork a child that keeps BOOT_KMSG_LOG current until the parent kills it or
+ * KMSG_DRAIN_MAX_S elapses, whichever comes first.  Returns the child pid, or
+ * -1 on error.
+ *
+ * The self-limit exists because the parent only stops the drainer once its
+ * listeners are bound, i.e. AFTER main()'s unbounded wait for a network.  Every
+ * init_module() this drainer covers (vkbd, eva_mode, the early nks4_inject
+ * attempt) happens in the first seconds, before that wait; the deferred loads
+ * run from the main loop, after the drainer is already stopped.  So on a unit
+ * with no cable or a slow DHCP lease the child used to poll for nothing,
+ * indefinitely.  The parent's later kill()+waitpid() is still correct after a
+ * self-exit: the child stays a zombie until reaped, so its pid cannot be
+ * reused, and the parent takes its own final snapshot regardless. */
+#define KMSG_DRAIN_MAX_S 60
+
 static pid_t start_kmsg_drainer(void)
 {
     pid_t pid;
+    int i;
     ensure_log_dir();
     dump_kmsg();                 /* one snapshot up front in case fork fails */
     pid = fork();
     if (pid != 0) return pid;    /* parent (pid>0) or error (-1) */
     signal(SIGTERM, SIG_DFL);    /* parent's handler would not exit our loop */
-    for (;;) { dump_kmsg(); usleep(150000); }
-    _exit(0);                    /* unreachable */
+    for (i = 0; i < KMSG_DRAIN_MAX_S * 1000 / 150; i++) { dump_kmsg(); usleep(150000); }
+    dump_kmsg();
+    _exit(0);
 }
 
 /* Unload every kernel module this daemon owns.  Single source of truth for
