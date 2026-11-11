@@ -42,6 +42,7 @@
 #include <linux/fs.h>
 #include <linux/slab.h>
 #include <linux/err.h>
+#include <linux/string.h>
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Read-only: exposes Eva's live CModeManager mode/edit-context state to screenremote via /proc/.eva_mode");
@@ -77,16 +78,20 @@ MODULE_PARM_DESC(eva_exe_path, "substring to match against a process's resolved 
 static struct proc_dir_entry *proc_mode;
 static struct work_struct setup_work;
 
-/* See eva_mode_peek.c's identical function for the full explanation of why
- * `current` (not Eva's task) is passed as the accounting task here. */
-static int read_eva_u32(struct mm_struct *mm, unsigned long addr, u32 *out)
+/* See eva_mode_peek.c's read_eva_u32() for the full explanation of why
+ * `current` (not Eva's task) is passed as the accounting task here.
+ *
+ * Copies `len` bytes that must all lie inside ONE page of Eva's address
+ * space - one mmap_sem round trip and one page pin however many fields the
+ * caller wants out of it. */
+static int read_eva_bytes(struct mm_struct *mm, unsigned long addr, void *out, size_t len)
 {
     struct page *page;
     void *kaddr;
     unsigned long off = addr & (PAGE_SIZE - 1);
     int ret;
 
-    if (off > PAGE_SIZE - 4)
+    if (len > PAGE_SIZE || off > PAGE_SIZE - len)
         return -EFAULT;
 
     down_read(&mm->mmap_sem);
@@ -97,10 +102,15 @@ static int read_eva_u32(struct mm_struct *mm, unsigned long addr, u32 *out)
         return -EFAULT;
 
     kaddr = kmap(page);
-    *out = *(u32 *)((char *)kaddr + off);
+    memcpy(out, (char *)kaddr + off, len);
     kunmap(page);
     put_page(page);
     return 0;
+}
+
+static int read_eva_u32(struct mm_struct *mm, unsigned long addr, u32 *out)
+{
+    return read_eva_bytes(mm, addr, out, sizeof(*out));
 }
 
 /* One entry per live process with an mm - collected under RCU (see below),
@@ -137,6 +147,53 @@ struct eva_candidate {
  * failed) rather than scanning and finding no Eva - see its use below. */
 static int eva_scan_failed;
 
+/* Winner of the last full scan in find_eva_mm(). Every /proc/.eva_mode read
+ * used to repeat that scan - a 7 KB kmalloc, an mm reference taken and
+ * dropped on every process in the system, and a d_path() under mmap_sem for
+ * every process not named eva_comm - to rediscover the same PID, at whatever
+ * rate the client polls STATE. Now a read first looks for this PID alone:
+ * one walk of the task list comparing integers, and a single mm reference.
+ *
+ * The comm recorded with the PID guards against PID reuse and exec: if the
+ * task at that PID is gone or no longer carries the name it matched under,
+ * the hint is dropped and the full scan runs again, exactly as before. Only
+ * the mm is never cached - holding that reference between reads would keep
+ * a dead Eva's whole address space alive.
+ *
+ * One deliberate narrowing: while the hinted process lives, a NEW match with
+ * a lower PID is not noticed (that takes PID wrap-around plus a second Eva).
+ * Not locked: the only reader is screenremote's single thread, and a torn
+ * update can at worst fail the comm check and cost one full scan. */
+static pid_t eva_hint_pid;
+static char  eva_hint_comm[TASK_COMM_LEN];
+
+static struct mm_struct *find_eva_mm_hinted(pid_t *out_pid)
+{
+    struct task_struct *p;
+    struct mm_struct *mm = NULL;
+    pid_t pid = eva_hint_pid;
+
+    if (!pid)
+        return NULL;
+    rcu_read_lock();
+    for_each_process(p) {
+        if (p->pid != pid)
+            continue;
+        if (!strncmp(p->comm, eva_hint_comm, TASK_COMM_LEN))
+            mm = get_task_mm(p);   /* non-sleeping, as in the full scan below */
+        break;
+    }
+    rcu_read_unlock();
+
+    if (!mm) {
+        eva_hint_pid = 0;
+        return NULL;
+    }
+    if (out_pid)
+        *out_pid = pid;
+    return mm;
+}
+
 static struct mm_struct *find_eva_mm(pid_t *out_pid)
 {
     struct task_struct *p;
@@ -146,6 +203,11 @@ static struct mm_struct *find_eva_mm(pid_t *out_pid)
 
     if (out_pid)
         *out_pid = 0;
+    result = find_eva_mm_hinted(out_pid);
+    if (result) {
+        eva_scan_failed = 0;
+        return result;
+    }
     cand = kmalloc(EVA_CANDIDATE_MAX * sizeof(*cand), GFP_KERNEL);
     if (!cand) {
         /* Distinguish "couldn't even look" from "looked and found nothing".
@@ -212,6 +274,10 @@ static struct mm_struct *find_eva_mm(pid_t *out_pid)
     result = (best >= 0) ? cand[best].mm : NULL;
     if (result && out_pid)
         *out_pid = cand[best].pid;
+    if (result) {
+        memcpy(eva_hint_comm, cand[best].comm, TASK_COMM_LEN);
+        eva_hint_pid = cand[best].pid;
+    }
     kfree(cand);
     return result;
 }
@@ -258,9 +324,22 @@ static int eva_mode_read_proc(char *page, char **start, off_t off,
         goto out;
     }
 
-    read_eva_u32(mm, modemgr_ptr + OFF_MM_SYSMODE, &sys_mode);
-    read_eva_u32(mm, modemgr_ptr + OFF_MM_EDITCTX,  &editctx);
-    read_eva_u32(mm, modemgr_ptr + OFF_MM_EDITSLOT, &editslot);
+    /* The three fields span 0x34 bytes of one object, so they normally share
+     * a page: fetch them with one lookup. Only when the object straddles a
+     * page boundary fall back to one lookup per field, as before. */
+    {
+        u32 blk[(OFF_MM_EDITSLOT - OFF_MM_SYSMODE) / 4 + 1];
+
+        if (read_eva_bytes(mm, modemgr_ptr + OFF_MM_SYSMODE, blk, sizeof(blk)) == 0) {
+            sys_mode = blk[0];
+            editctx  = blk[(OFF_MM_EDITCTX  - OFF_MM_SYSMODE) / 4];
+            editslot = blk[(OFF_MM_EDITSLOT - OFF_MM_SYSMODE) / 4];
+        } else {
+            read_eva_u32(mm, modemgr_ptr + OFF_MM_SYSMODE, &sys_mode);
+            read_eva_u32(mm, modemgr_ptr + OFF_MM_EDITCTX,  &editctx);
+            read_eva_u32(mm, modemgr_ptr + OFF_MM_EDITSLOT, &editslot);
+        }
+    }
 
     len = snprintf(page, count,
         "RESOLVED=1 EVA_PID=%d SYS_MODE=%u EDITCTX_RAW=%u EDITCTX_SLOT=%d\n",

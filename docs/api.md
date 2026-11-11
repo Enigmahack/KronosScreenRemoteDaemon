@@ -397,6 +397,7 @@ Notes for implementers:
 - `len` in the frame prefix is the total payload including the 9-byte rect header - read `len` bytes, then parse.
 - `enc` in the handshake is what the daemon *prefers*; individual frames can still arrive as `enc=0` (tiny rects, or when compression would expand). Always switch on the frame's own byte.
 - Change mode at 15 fps with the byte-rate cap engaged simply delivers fewer frames; there is no "dropped frame" signal because nothing is dropped - the next rect covers everything that changed since the last one you received.
+- Change mode backs off on a static screen (both protocol versions): after 30 consecutive unchanged diffs (2 s at 15 fps) the daemon compares the screen 5 times a second instead of at the session's fps. Any detected change, and any mutating control command, restores the full rate immediately. The only visible effect is that the first frame of a change made on the unit's own panel after a quiet period can arrive up to 200 ms late.
 - `REFRESH` on the control port forces the next change-mode tick to send a full-canvas rect (both protocol versions).
 
 ---

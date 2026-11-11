@@ -171,7 +171,7 @@
 #define KBD_EV_KEY  1
 
 /*  Version */
-#define SCREENREMOTE_VERSION "3.1.4"
+#define SCREENREMOTE_VERSION "3.1.5"
 #ifndef BUILD_ID
 #define BUILD_ID "dev"
 #endif
@@ -952,16 +952,54 @@ static void apply_palette_to_fb0(void)
  * low byte - see the fb1_native_bpp block comment up top) into fb1_shadow (a
  * plain contiguous byte-per-pixel buffer) so every other fb1_map reader in
  * this file keeps working unchanged. Called once from fb1_open() to seed the
- * buffer, then once per main-loop iteration (top of the loop, before anything
- * reads fb1_map) so both the staging path and the zero-copy "pull mode" reads
- * see an at-most-one-tick-stale frame. No-op on Kronos (fb1_native_bpp==8). */
-static struct timespec fb1_shadow_t;   /* last refresh, for fb1_shadow_due() */
-static int fb1_shadow_due(void)
+ * buffer; after that only through fb1_shadow_sync() below, by whichever
+ * reader is about to look at fb1_map. No-op on Kronos (fb1_native_bpp==8). */
+static struct timespec fb1_shadow_t;   /* last refresh, for fb1_shadow_sync() */
+static unsigned fb1_shadow_epoch;      /* bumped once per ctrl command */
+static unsigned fb1_shadow_epoch_done; /* epoch the shadow was last refreshed in */
+
+/* Change-mode idle backoff. A static screen used to be compared in full at
+ * the client's frame rate forever - 15 times a second, ~1.5 MB a second pulled
+ * through the L2 that the daemon's core shares with an RT worker on Nautilus,
+ * to learn that nothing moved. After DIFF_IDLE_AFTER consecutive unchanged
+ * diffs the cadence drops to DIFF_IDLE_HZ; any detected change, and any
+ * mutating ctrl command (the client is about to cause one), restores the full
+ * rate at once. Cost: a change that originates on the unit itself after the
+ * screen has sat still can reach the client up to 1/DIFF_IDLE_HZ s late,
+ * once - the diff that sees it also ends the backoff.
+ * See diff_interval_ns(). */
+#define DIFF_IDLE_AFTER 30   /* unchanged diffs before backing off (2 s at 15 fps) */
+#define DIFF_IDLE_HZ    5
+static int g_diff_idle;      /* consecutive unchanged change-mode diffs, saturating */
+static void fb1_refresh_shadow(void);
+
+/* Nautilus only: bring the 8-bit shadow up to date for a reader of fb1_map.
+ * EVERY reader of fb1_map calls this first - there is no periodic refresh.
+ * The refresh is a full-frame de-interleave (~1.2 ms on the N3160), and it
+ * used to run at the top of every main-loop tick or at 5 Hz, plus once per
+ * ctrl command whether or not that command looked at the screen (a 100 Hz CC
+ * stream alone cost 12% of a core). Pulling it from the readers instead makes
+ * an idle daemon, and every command that never touches fb1_map, pay nothing.
+ *
+ * Refreshes when a new ctrl command has started since the last refresh (so a
+ * command's first read is always current, as before), or when the shadow is
+ * older than FB1_SHADOW_MAX_AGE_MS - which covers the main-loop readers and a
+ * command that sleeps between injecting input and reading the result. Reads
+ * closer together than that share one refresh. No-op on Kronos, where
+ * fb1_map is the device mapping itself. */
+#define FB1_SHADOW_MAX_AGE_MS 10
+static void fb1_shadow_sync(void)
 {
     struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (now.tv_sec - fb1_shadow_t.tv_sec) * 1000L +
-           (now.tv_nsec - fb1_shadow_t.tv_nsec) / 1000000L >= 200;
+    if (fb1_native_bpp != 16) return;
+    if (fb1_shadow_epoch_done == fb1_shadow_epoch) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if ((now.tv_sec - fb1_shadow_t.tv_sec) * 1000L +
+            (now.tv_nsec - fb1_shadow_t.tv_nsec) / 1000000L < FB1_SHADOW_MAX_AGE_MS)
+            return;
+    }
+    fb1_refresh_shadow();
+    fb1_shadow_epoch_done = fb1_shadow_epoch;
 }
 static void fb1_refresh_shadow(void)
 {
@@ -1361,6 +1399,7 @@ static void ss_sample(uint8_t *out)
     uint32_t band = (fb_h + SS_SAMPLE_N - 1) / SS_SAMPLE_N;  /* rows per digest byte */
     uint32_t i, row, col;
 
+    fb1_shadow_sync();
     /* Each output byte digests a horizontal BAND of the visible image, so EVERY
      * pixel contributes to the comparison.  This used to read SS_SAMPLE_N lone
      * pixels - 16 points out of ~480,000 - which is why the screensaver stayed
@@ -1459,6 +1498,7 @@ static void do_mirror(void)
 {
     uint32_t y;
     if (!fb0_map || !fb1_map) return;
+    fb1_shadow_sync();
 
     if (!mirror_shadow) {
         mirror_shadow = malloc(frame_bytes);
@@ -1784,14 +1824,10 @@ static int send_frame(int fd)
     int      have_bar = fb_w <= BOOT_BAR_MAX_FB_W && boot_progress_bar_state(&bg, &filled);
     uint8_t  bar_row0[BOOT_BAR_MAX_FB_W], bar_row1[BOOT_BAR_MAX_FB_W];
 
-    /* Nautilus only: the main loop's top-of-tick refresh is enough for the
-     * mirror/screensaver/boot-gate consumers, but MODE_PULL calls straight
-     * into this function from inside select()'s idle wait (up to a full
-     * second, see PULL's select() timeout) - without a refresh right here, a
-     * pull-mode client sees a frame as stale as its own poll interval rather
-     * than "at most one main-loop tick" (found 2026-09-19). Idempotent/cheap
-     * if the top-of-loop refresh already ran this tick. */
-    if (fb1_native_bpp == 16) fb1_refresh_shadow();
+    /* Nautilus only: this reads fb1_map, so sync the 8-bit shadow first (see
+     * fb1_shadow_sync()). MODE_PULL calls straight into this function from
+     * inside select()'s idle wait, so nothing else has refreshed it. */
+    fb1_shadow_sync();
 
     put_le32(hdr, frame_bytes);
     TCP_CORK_ON(fd);
@@ -2211,6 +2247,8 @@ static int v3_update(int fd, int force_full, int want_empty)
         if (changed)
             changed = v3_find_dirty_rect(rlo, rhi, &x0, &y0, &w, &h);
     }
+    if (changed)
+        g_diff_idle = 0;   /* also when the byte-rate cap defers the send below */
     if (changed && (size_t)w * h * 4 >= (size_t)g_stream_w * g_stream_h * 3) {
         if (partial_staging) { v3_capture(); partial_staging = 0; }
         x0 = 0; y0 = 0; w = g_stream_w; h = g_stream_h;   /* >75% dirty: just send it all */
@@ -2650,6 +2688,7 @@ static int on_pads_page(void)
     int i, matches = 0;
     if (!fb1_map)
         return 0;
+    fb1_shadow_sync();
     for (i = 0; i < NUM_PAD_REGIONS; i++) {
         struct pad_region *r = &g_pad_regions[i];
         int x = r->x0 + PAD_FINGERPRINT_INSET;
@@ -2687,6 +2726,7 @@ static int toggle_is_on(int x, int y)
     unsigned char idx;
     if (!fb1_map || x < 0 || x >= (int)fb_w || y < 0 || y >= (int)fb_h)
         return 0;
+    fb1_shadow_sync();
     idx = fb1_map[y * (int)fb1_stride + x];
     return (pal_r[idx] >> 8) > TOGGLE_BRIGHT_R_THRESHOLD;
 }
@@ -2720,6 +2760,7 @@ static double mode_ref_score(const struct mode_px_ref *refs, int count)
     int i, matches = 0;
     if (!fb1_map || !refs || count <= 0)
         return 0.0;
+    fb1_shadow_sync();
     for (i = 0; i < count; i++) {
         const struct mode_px_ref *p = &refs[i];
         unsigned char idx;
@@ -2808,29 +2849,52 @@ static const int g_eva_sysmode_to_pub[7] = {
  * buf NUL-terminated on a successful (nonempty) read, 0 (buf untouched) if
  * eva_mode.ko isn't loaded, its /proc node isn't there, or the read failed -
  * callers already treat all of those the same way (return 0, don't touch
- * *out_*). Read fresh every call (no caching), same live-read philosophy as
- * on_pads_page()/toggle_is_on() against fb1_map (found 2026-09-19). */
+ * *out_*).
+ *
+ * A successful read is reused for EVA_MODE_CACHE_MS. One MODE_DETAIL used to
+ * cost up to three separate reads of the node, and a client polling STATE and
+ * SYSINFO back to back two more - each one a trip into eva_mode.ko, which
+ * takes Eva's mmap_sem. The cache is dropped by every mutating ctrl command
+ * (see process_ctrl_cmd()), so a reply to "BTN ... then STATE" is never served
+ * from before the button press; the only staleness left is up to
+ * EVA_MODE_CACHE_MS after a change made on the unit's own panel. Failed reads
+ * are not cached. Well under EVA_CONFIRM_DELAY_MS, so the boot gate's
+ * confirm-after-delay re-read is always a fresh one. */
+#define EVA_MODE_CACHE_MS 100
+static char            g_eva_cache[256];
+static int             g_eva_cache_valid;
+static struct timespec g_eva_cache_t;
+
 static int eva_mode_slurp(char *buf, size_t cap)
 {
     int fd;
     ssize_t n;
+    struct timespec now;
 
-    if (!g_eva_mode_loaded)
+    if (!g_eva_mode_loaded || cap == 0)
         return 0;
-    fd = open("/proc/.eva_mode", O_RDONLY);
-    if (fd < 0)
-        return 0;
-    n = read(fd, buf, cap - 1);
-    close(fd);
-    if (n <= 0)
-        return 0;
-    buf[n] = '\0';
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (!g_eva_cache_valid ||
+        (now.tv_sec - g_eva_cache_t.tv_sec) * 1000L +
+        (now.tv_nsec - g_eva_cache_t.tv_nsec) / 1000000L >= EVA_MODE_CACHE_MS) {
+        g_eva_cache_valid = 0;
+        fd = open("/proc/.eva_mode", O_RDONLY);
+        if (fd < 0)
+            return 0;
+        n = read(fd, g_eva_cache, sizeof(g_eva_cache) - 1);
+        close(fd);
+        if (n <= 0)
+            return 0;
+        g_eva_cache[n] = '\0';
+        g_eva_cache_valid = 1;
+        g_eva_cache_t = now;
+    }
+    snprintf(buf, cap, "%s", g_eva_cache);
     return 1;
 }
 
-/* Reads eva_mode.ko's /proc/.eva_mode - a single line, read fresh every
- * call (no caching), same live-read philosophy as on_pads_page()/
- * toggle_is_on() against fb1_map. Returns 1 and fills *out_mode (public
+/* Reads eva_mode.ko's /proc/.eva_mode - a single line, at most
+ * EVA_MODE_CACHE_MS old (see eva_mode_slurp()). Returns 1 and fills *out_mode (public
  * 1-7 numbering, already translated) / *out_editctx (0-2, no translation
  * needed - eva_mode.ko's EDITCTX_RAW already matches this daemon's
  * EDITCTX_NONE/COMBI/SEQUENCE numbering) on a resolved reading; returns 0
@@ -3370,8 +3434,7 @@ static void get_mode_state(int *out_mode, int *out_editctx, const char **out_sou
  * LCD, so - same underlying fact apply_boot_splash() documents above - it never
  * touches /dev/fb1 and can never be captured from this daemon's own video stream.
  *
- * Percent is read fresh every call (no caching - matches this file's existing
- * live-read philosophy for small /proc scalars, e.g. eva_mode_read() above); left
+ * Percent is cached for NKS4_PROGRESS_CACHE_MS (see the comment in the body); left
  * at -1 if the file is missing/unreadable (module not loaded, or not real
  * hardware) or reports something outside 0-100. Hardware version IS cached after
  * the first successful read - it's a fixed board-identification byte for the life
@@ -3379,20 +3442,41 @@ static void get_mode_state(int *out_mode, int *out_editctx, const char **out_sou
  * paying for the extra open()/read() once it's known. Returns 1 if pct was read
  * successfully, 0 otherwise (pct is still set to -1 either way, so a caller can
  * always format it directly). */
+#define NKS4_PROGRESS_CACHE_MS 250
 static int nks4_progress_read(int *out_pct, int *out_hwver)
 {
     static int hwver_cached = -1;
+    static int pct_cached = -1, pct_cache_valid;
+    static struct timespec pct_cache_t;
+    struct timespec now;
     FILE *f;
     int   pct = -1;
 
-    f = fopen("/proc/OmapNKS4ProgressBar", "r");
-    if (f) {
-        if (fscanf(f, "%d", &pct) != 1)
+    /* The percent is reused for NKS4_PROGRESS_CACHE_MS. While the boot gate
+     * is closed every streamed frame asks for it at least twice (once to
+     * decide whether to composite, once to draw), so at 15 fps this was 30+
+     * fopen/fscanf/fclose round trips a second on a value the panel driver
+     * moves a few times a second at most - during the boot window, when the
+     * rest of the system is busiest. A bar that lags by a quarter second is
+     * not visible. Failed reads are cached too: a missing node stays missing. */
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (pct_cache_valid &&
+        (now.tv_sec - pct_cache_t.tv_sec) * 1000L +
+        (now.tv_nsec - pct_cache_t.tv_nsec) / 1000000L < NKS4_PROGRESS_CACHE_MS) {
+        pct = pct_cached;
+    } else {
+        f = fopen("/proc/OmapNKS4ProgressBar", "r");
+        if (f) {
+            if (fscanf(f, "%d", &pct) != 1)
+                pct = -1;
+            fclose(f);
+        }
+        if (pct < 0 || pct > 100)
             pct = -1;
-        fclose(f);
+        pct_cached      = pct;
+        pct_cache_t     = now;
+        pct_cache_valid = 1;
     }
-    if (pct < 0 || pct > 100)
-        pct = -1;
 
     if (hwver_cached < 0) {
         f = fopen("/proc/OmapNKS4HardwareVersion", "r");
@@ -5180,70 +5264,83 @@ static int is_gcc_clone(const char *name)
            strstr(name, ".constprop.") || strstr(name, ".cold");
 }
 
-/* Resolve every probe from /proc/kallsyms in TWO passes.
+/* Resolve every probe from ONE read of /proc/kallsyms, applying a two-tier
+ * preference per probe.
  *
- * Pass 1 additionally requires the symbol type to be text (t/T/w/W).  Every
- * probe here targets a function, and honouring the type char - which was
- * already being parsed and thrown away - closes a whole class of mis-binding:
- * /proc/kallsyms also carries __kstrtab_/__ksymtab_/__kcrctab_ DATA entries
- * that embed an exported function's name verbatim, so if any probed symbol
- * ever became EXPORT_SYMBOL'd those would otherwise match a .rodata address
- * before the function itself.
+ * Tier 1 (preferred) requires the symbol type to be text (t/T/w/W).  Every
+ * probe here targets a function, and honouring the type char closes a whole
+ * class of mis-binding: /proc/kallsyms also carries __kstrtab_/__ksymtab_/
+ * __kcrctab_ DATA entries that embed an exported function's name verbatim, so
+ * if any probed symbol ever became EXPORT_SYMBOL'd those would otherwise match
+ * a .rodata address before the function itself.
  *
- * Pass 2 runs only for probes still unresolved and drops the type
- * requirement.  This exists because the type filter must NOT be able to make
- * things worse: both callers treat an unresolved probe as terminal and
- * non-retryable for the whole boot (try_load_nks4_inject() returns -1 =
- * "front-panel injection disabled"; load_midi_bridge() gives up on MIDI
- * entirely).  On 2.6.32 s_show() renders a module symbol's type as
- * `exported ? toupper : tolower`, where `exported` means __ksymtab
- * membership rather than STB_GLOBAL - so these non-EXPORT_SYMBOL'd symbols
- * should all render as lowercase 't', which pass 1 accepts.  "Should" is not
- * good enough to gate MIDI and front-panel injection on, hence the fallback:
- * pass 1 is pure hardening, pass 2 guarantees we never resolve less than the
- * old single-pass code did.
+ * Tier 2 (fallback) is the first match of ANY type, used only for a probe
+ * that found no text match by the end of the file.  It exists because the
+ * type filter must NOT be able to make things worse: both callers treat an
+ * unresolved probe as terminal and non-retryable for the whole boot
+ * (try_load_nks4_inject() returns -1 = "front-panel injection disabled";
+ * load_midi_bridge() gives up on MIDI entirely).  On 2.6.32 s_show() renders
+ * a module symbol's type as `exported ? toupper : tolower`, where `exported`
+ * means __ksymtab membership rather than STB_GLOBAL - so these
+ * non-EXPORT_SYMBOL'd symbols should all render as lowercase 't', which tier
+ * 1 accepts.  "Should" is not good enough to gate MIDI and front-panel
+ * injection on, hence the fallback.
  *
- * The clone rejection applies to BOTH passes - it is the part that actually
+ * This used to be two literal passes over the file: pass 1 with the type
+ * filter, then rewind and pass 2 without it for whatever was left.  The
+ * result is identical - a probe unresolved after pass 1 has no text match
+ * anywhere, so pass 2's first match was always the first non-text match,
+ * which is exactly what fallback[] records here on the way through.  The
+ * difference is cost: the VM-only *ForTest probes never resolve on real
+ * hardware, so `unresolved` never reached 0 and BOTH passes always ran to the
+ * end of the file - tens of thousands of lines, each formatted by the kernel
+ * and sscanf'd here, twice, on every call, during the boot window.
+ *
+ * The clone rejection applies to both tiers - it is the part that actually
  * fixes a live mis-binding (see is_gcc_clone), and unlike the type filter it
  * cannot cost us a legitimate symbol. */
+#define KALLSYMS_MAX_PROBES 16
 static void kallsyms_resolve(struct sym_probe *probes, int nprobes)
 {
     FILE *f;
     char line[256];
-    int i, pass, unresolved = nprobes;
+    unsigned long fallback[KALLSYMS_MAX_PROBES];
+    int i, unresolved = nprobes;
 
     for (i = 0; i < nprobes; i++)
         *probes[i].out = 0;
+    if (nprobes > KALLSYMS_MAX_PROBES)
+        return;   /* a new caller outgrew fallback[] - everything stays unresolved */
+    memset(fallback, 0, sizeof(fallback));
     f = fopen("/proc/kallsyms", "r");
     if (!f) return;
-    for (pass = 0; pass < 2 && unresolved > 0; pass++) {
-        if (pass && fseek(f, 0L, SEEK_SET) != 0) break;
-        while (unresolved > 0 && fgets(line, sizeof(line), f)) {
-            unsigned long addr; char type, name[256];
-            if (sscanf(line, "%lx %c %255s", &addr, &type, name) != 3) continue;
-            /* A zero address is never a usable symbol here, and accepting one
-             * would desync the bookkeeping below: *probes[i].out would stay 0 -
-             * still "unresolved" by the !*probes[i].out test - while `unresolved`
-             * had already been decremented for it. Both loops key off
-             * `unresolved > 0`, so they could exit with probes still unfilled;
-             * worse, the same line matching again in pass 2 would decrement it
-             * past zero. kallsyms renders 0 for restricted reads (kptr_restrict),
-             * which this 2.6.32-as-root context does not produce - so this is
-             * belt-and-braces, kept because both callers treat an unresolved
-             * probe as terminal and non-retryable for the whole boot. */
-            if (addr == 0) continue;
-            if (pass == 0 &&
-                type != 't' && type != 'T' && type != 'w' && type != 'W') continue;
-            if (is_gcc_clone(name)) continue;
-            for (i = 0; i < nprobes; i++) {
-                if (!*probes[i].out && strstr(name, probes[i].substr)) {
-                    *probes[i].out = addr;
-                    unresolved--;
-                }
+    while (unresolved > 0 && fgets(line, sizeof(line), f)) {
+        unsigned long addr; char type, name[256];
+        int is_text;
+        if (sscanf(line, "%lx %c %255s", &addr, &type, name) != 3) continue;
+        /* A zero address is never a usable symbol here, and it is also this
+         * function's own "not found yet" marker in both *probes[i].out and
+         * fallback[], so it must never be stored as a result. kallsyms renders
+         * 0 for restricted reads (kptr_restrict), which this 2.6.32-as-root
+         * context does not produce - belt-and-braces, kept because both
+         * callers treat an unresolved probe as terminal for the whole boot. */
+        if (addr == 0) continue;
+        if (is_gcc_clone(name)) continue;
+        is_text = type == 't' || type == 'T' || type == 'w' || type == 'W';
+        for (i = 0; i < nprobes; i++) {
+            if (*probes[i].out || !strstr(name, probes[i].substr)) continue;
+            if (is_text) {
+                *probes[i].out = addr;
+                unresolved--;
+            } else if (!fallback[i]) {
+                fallback[i] = addr;
             }
         }
     }
     fclose(f);
+    for (i = 0; i < nprobes; i++)
+        if (!*probes[i].out)
+            *probes[i].out = fallback[i];
 }
 
 static void resolve_kallsyms(unsigned long *recv_fn,    unsigned long *reg_fn,
@@ -5941,10 +6038,21 @@ static void sysex_poll(int readable)
  * fd >= 0: write response to fd.  fd == -1: fire-and-forget, no response. */
 static void process_ctrl_cmd(const char *line, int fd)
 {
-    /* Nautilus: several commands below (PIXEL/REGION/mode detection/...) read
-     * fb1_map, whose 8-bit shadow is otherwise only refreshed at 5 Hz - make it
-     * fresh for this command. Kronos: no-op. */
-    if (fb1_native_bpp == 16) fb1_refresh_shadow();
+    /* Nautilus: mark the 8-bit shadow of fb1 as needing a refresh before this
+     * command's first read of fb1_map (PIXEL/REGION/mode detection/...). The
+     * refresh itself happens in fb1_shadow_sync(), and only if the command
+     * actually reads the screen. */
+    fb1_shadow_epoch++;
+    /* A mutating command is about to change what the synth shows and reports:
+     * end the stream's idle backoff so the result is diffed at the full frame
+     * rate, and drop the cached /proc/.eva_mode line so a STATE that follows
+     * cannot be answered from before this command. Read-only polls (STATE,
+     * SYSINFO, ...) deliberately do neither - a client polling once a second
+     * must not keep the diff at full rate or defeat the cache. */
+    if (cmd_class(line) == CMD_MUTATING) {
+        g_diff_idle = 0;
+        g_eva_cache_valid = 0;
+    }
 #define REPLY(msg, len) do { if (fd >= 0) write_all(fd, (msg), (len)); } while (0)
 /* For a string-literal reply, sizeof(s)-1 computes the length at compile
  * time instead of it being hand-counted at every call site - every such
@@ -6153,6 +6261,7 @@ static void process_ctrl_cmd(const char *line, int fd)
             rh = ry1 - ry0 + 1;
             if (fb1_map && (long)rw * (long)rh <= 8192) {
                 static char resp[8192 * 2 + 64];
+                fb1_shadow_sync();
                 int rlen = snprintf(resp, sizeof(resp), "W=%d H=%d ", rw, rh);
                 for (y = 0; y < rh; y++) {
                     for (x = 0; x < rw; x++) {
@@ -6180,7 +6289,9 @@ static void process_ctrl_cmd(const char *line, int fd)
         if (sscanf(line + 6, "%d %d", &px, &py) == 2 &&
             px >= 0 && px < (int)fb_w && py >= 0 && py < (int)fb_h && fb1_map) {
             char resp[24];
-            int rlen = snprintf(resp, sizeof(resp), "V=%u\n",
+            int rlen;
+            fb1_shadow_sync();
+            rlen = snprintf(resp, sizeof(resp), "V=%u\n",
                                  (unsigned)fb1_map[py * (int)fb1_stride + px]);
             REPLY(resp, (size_t)rlen);
         } else {
@@ -7056,10 +7167,7 @@ static int send_dirty_rect(int fd, uint32_t first_row, uint32_t row_count)
  * the just-sent frame without an extra copy. */
 static int capture_to_staging(void)
 {
-    /* Same rationale as send_frame()'s identical guard: this can run after
-     * select() has blocked for a while, so the top-of-loop refresh alone
-     * isn't enough to guarantee freshness at the actual read below. */
-    if (fb1_native_bpp == 16) fb1_refresh_shadow();
+    fb1_shadow_sync();   /* Nautilus: this reads fb1_map */
     if (fb1_stride == fb_w) {
         memcpy(staging, fb1_map, frame_bytes);
     } else {
@@ -7072,6 +7180,57 @@ static int capture_to_staging(void)
     apply_boot_progress_bar(staging);   /* no-op once BOOT= clears or the proc interface is unavailable */
     if (!shadow_valid) return 1;
     return memcmp(staging, shadow, frame_bytes) != 0;
+}
+
+/* Steady-state v2 change-mode capture: the client already has a full frame
+ * (shadow_valid) and nothing is being composited (boot gate cleared), so only
+ * the rows that differ are worth touching.
+ *
+ * capture_to_staging() + find_dirty_rows() cost, on EVERY tick: one read of
+ * the whole framebuffer, a 480 KB write into staging, a full compare against
+ * shadow, and - when anything had changed - a second full compare to find
+ * which rows. Here each row is read from the framebuffer exactly once, into
+ * a row-sized scratch buffer that never leaves L1, and compared there. An
+ * unchanged screen writes nothing at all and is compared once; a changed one
+ * is compared once and copied only from its first dirty row down.
+ *
+ * (Reading each row once matters on Kronos, where fb1_map is uncached device
+ * memory: comparing against the mapping and then copying the dirty rows out
+ * of it would read those rows twice at device speed.)
+ *
+ * Returns 0 if nothing differs. Otherwise rows [*first_out, +*count_out) are
+ * the dirty span and staging rows from *first_out to the bottom of the frame
+ * are fresh. Rows above the span are NOT, with one exception: when the span
+ * is big enough that send_dirty_rect() could fall back to sending all of
+ * staging (its RLE no longer beats a raw frame), they are filled in from
+ * shadow - which those rows were just proven equal to - so that fallback
+ * always has a complete frame. The caller folds the sent rows into shadow
+ * rather than swapping the two buffers. */
+static int capture_dirty_rows(uint32_t *first_out, uint32_t *count_out)
+{
+    static uint8_t rowbuf[BOOT_BAR_MAX_FB_W];   /* caller checks fb_w fits */
+    uint32_t y, first = fb_h, last = 0, raw;
+
+    fb1_shadow_sync();   /* Nautilus: this reads fb1_map */
+    for (y = 0; y < fb_h; y++) {
+        memcpy(rowbuf, fb1_map + (size_t)y * fb1_stride, fb_w);
+        if (memcmp(rowbuf, shadow + (size_t)y * fb_w, fb_w) != 0) {
+            if (first == fb_h) first = y;
+            last = y;
+        }
+        if (first != fb_h)
+            memcpy(staging + (size_t)y * fb_w, rowbuf, fb_w);
+    }
+    if (first == fb_h) return 0;
+
+    /* PackBits expands incompressible data by at most 1 byte in 128. */
+    raw = (last - first + 1) * fb_w;
+    if (first > 0 && raw + raw / 64 + 16 >= frame_bytes)
+        memcpy(staging, shadow, (size_t)first * fb_w);
+
+    *first_out = first;
+    *count_out = last - first + 1;
+    return 1;
 }
 
 /* EVA-ready gate for the DEFERRED midi_bridge load.  midi_bridge's tap does a
@@ -7106,6 +7265,7 @@ static void fb_metrics(int *pct, int *distinct)
     if (pct) *pct = 0;
     if (distinct) *distinct = 0;
     if (!fb1_map || total == 0) return;
+    fb1_shadow_sync();
     memset(seen, 0, sizeof(seen));
     for (i = 0; i < total; i += 37) {
         uint8_t v = fb1_map[i];
@@ -7519,6 +7679,17 @@ static long frame_interval_ns(int fps)
 {
     if (fps <= 0 || fps > FPS_MAX) fps = FPS_MAX;
     return 1000000000L / fps;
+}
+
+/* Interval between change-mode diffs: the client's frame interval, stretched
+ * to 1/DIFF_IDLE_HZ once the screen has been unchanged for DIFF_IDLE_AFTER
+ * diffs in a row (see g_diff_idle). Never shortens a client's own slower fps. */
+static long diff_interval_ns(int fps)
+{
+    long ns = frame_interval_ns(fps);
+    if (g_diff_idle >= DIFF_IDLE_AFTER && ns < 1000000000L / DIFF_IDLE_HZ)
+        ns = 1000000000L / DIFF_IDLE_HZ;
+    return ns;
 }
 
 /* Shrink *tv so it represents at most max_us, leaving it alone if it already
@@ -8082,15 +8253,8 @@ int main(void)
 
         if (g_exit) break;
 
-        /* Nautilus only (fb1_native_bpp==16): resync the 8-bit shadow fb1_map
-         * from the real 16bpp device memory before anything below reads it.
-         * It only feeds heuristics (see fb1_refresh_shadow()'s comment) - the
-         * v3 stream reads the device mapping directly - so it is refreshed at
-         * 5 Hz, plus every tick while the VGA mirror or boot gate need it, plus
-         * on demand at the top of process_ctrl_cmd(). 1.2 ms per refresh on the
-         * N3160; at 15 Hz that alone was ~2% of a core for nothing. */
-        if (fb1_native_bpp == 16 && (mirror_on || g_boot_active || fb1_shadow_due()))
-            fb1_refresh_shadow();
+        /* No per-tick refresh of the Nautilus 8-bit shadow here: every reader
+         * of fb1_map pulls its own through fb1_shadow_sync(). */
 
         /* lit_state() may trust g_lit_dirty only while a change-mode v3
          * client has a valid shadow, i.e. every screen change is diffed. */
@@ -8442,12 +8606,15 @@ int main(void)
         /* Change-driven frame send */
         if (client_fd >= 0 && client_mode == MODE_CHANGE) {
             struct timespec ts;
-            long frame_ns = frame_interval_ns(client_fps);
+            long frame_ns = diff_interval_ns(client_fps);   /* backs off on a static screen */
             clock_gettime(CLOCK_MONOTONIC, &ts);
             long elapsed = (ts.tv_sec  - last_frame.tv_sec)  * 1000000000L
                          + (ts.tv_nsec - last_frame.tv_nsec);
             if (elapsed >= frame_ns) {
                 last_frame = ts;
+                /* Count this diff as unchanged up front; whichever path below
+                 * finds a change puts the counter back to 0. */
+                if (g_diff_idle < DIFF_IDLE_AFTER) g_diff_idle++;
 
                 if (client_ver == 0x03) {
                     /* Native stream: one rect per tick, byte-rate capped. A
@@ -8456,8 +8623,29 @@ int main(void)
                         close(client_fd); client_fd = -1; v3_shadow_valid = 0;
                         g_ctrl_allowed_ip = 0;
                     }
+                } else if (shadow_valid && !g_boot_active && fb_w <= BOOT_BAR_MAX_FB_W) {
+                    /* Steady state: diff row by row, touch only what changed
+                     * (see capture_dirty_rows()). */
+                    uint32_t first_row, row_count;
+                    if (capture_dirty_rows(&first_row, &row_count)) {
+                        int send_ok = row_count >= fb_h
+                            ? send_frame_buf(client_fd, staging) == 0
+                            : send_dirty_rect(client_fd, first_row, row_count) == 0;
+                        g_diff_idle = 0;
+                        if (!send_ok) {
+                            close(client_fd); client_fd = -1; shadow_valid = 0;
+                            g_ctrl_allowed_ip = 0;
+                        } else {
+                            /* Only the dirty span was sent: fold it into shadow. */
+                            memcpy(shadow  + (size_t)first_row * fb_w,
+                                   staging + (size_t)first_row * fb_w,
+                                   (size_t)row_count * fb_w);
+                        }
+                    }
                 } else if (capture_to_staging()) {
+                    /* No frame sent yet, or boot compositing active: whole-frame path. */
                     int send_ok;
+                    g_diff_idle = 0;
                     if (!shadow_valid) {
                         send_ok = send_frame_buf(client_fd, staging) == 0;
                     } else {
@@ -8537,8 +8725,12 @@ int main(void)
                 clock_gettime(CLOCK_MONOTONIC, &ts_now);
                 long ns_since  = (ts_now.tv_sec  - last_frame.tv_sec)  * 1000000000L
                                + (ts_now.tv_nsec - last_frame.tv_nsec);
-                long ns_remain = frame_interval_ns(client_fps) - ns_since;
+                long ns_remain = diff_interval_ns(client_fps) - ns_since;
                 us = ns_remain > 0 ? ns_remain / 1000 : 0;
+                /* The VGA mirror keeps its own frame cadence while the diff is
+                 * backed off. */
+                if (mirror_on && us > frame_interval_ns(client_fps) / 1000)
+                    us = frame_interval_ns(client_fps) / 1000;
             } else {
                 us = frame_interval_ns(client_fps) / 1000;
             }
@@ -8637,6 +8829,7 @@ int main(void)
                     g_ctrl_allowed_ip = handshake.peer.sin_addr.s_addr;
                     clock_gettime(CLOCK_MONOTONIC, &last_frame);
                     client_just_connected = 1;
+                    g_diff_idle = 0;   /* a new session starts at the full diff rate */
                     fprintf(stderr, "screenremote: client connected proto=v%u mode=%u fps=%u from %s\n",
                             client_ver, client_mode, client_fps, inet_ntoa(handshake.peer.sin_addr));
                     if (client_ver == 0x03) {
