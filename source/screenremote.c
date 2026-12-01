@@ -8204,9 +8204,13 @@ int main(void)
     /* Wait for usable network.  This wait is unbounded (a unit with no link can
      * sit here indefinitely), so it MUST honor a shutdown request - otherwise
      * SIGTERM can't stop the daemon until the network comes up. */
+    int network_wait_logged = 0;
     while (!network_ok()) {
         if (g_exit) { graceful_shutdown(kmsg_pid); return 0; }
-        fprintf(stderr, "screenremote: waiting for network...\n");
+        if (!network_wait_logged) {
+            fprintf(stderr, "screenremote: waiting for network...\n");
+            network_wait_logged = 1;
+        }
         check_mirror_flag();
         sleep(5);
     }
