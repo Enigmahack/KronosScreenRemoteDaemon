@@ -36,7 +36,7 @@ eva_mode_ko.h: ../eva_mode_module/eva_mode.c ../eva_mode_module/Kbuild
 mode_page_hook_ko.h: ../mode_page_hook_module/mode_page_hook.c ../mode_page_hook_module/Kbuild
 	$(MAKE) -C ../mode_page_hook_module -f Makefile.module
 
-midi_tcp_bin.h: midi_tcp.c
+midi_tcp_bin.h: midi_tcp.c midi_source_merge.h
 	$(CC) $(CFLAGS) -o midi_tcp_bin midi_tcp.c
 	xxd -i midi_tcp_bin > $@
 	rm -f midi_tcp_bin

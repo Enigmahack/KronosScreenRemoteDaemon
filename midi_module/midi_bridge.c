@@ -6,6 +6,7 @@
  *
  *   /proc/.midi_in    - write raw MIDI bytes to inject into OA.ko MIDI IN
  *   /proc/.midi_ring  - read the Kronos MIDI OUT stream (notes, CC, bend, SysEx)
+ *   /proc/.midi_ring_sources - source-tagged MIDI OUT records for midi_tcp
  *   /proc/.midi_ports - diagnostic: out-queue tap state
  *
  * MIDI IN (unchanged from midi_inject): resolve sMidiInPorts via the byte pattern
@@ -23,9 +24,8 @@
  * stream: performance appears once (per-port queues don't echo it - verified) and a
  * dump to ANY destination is captured. q0 (active-sensing) is excluded.
  *
- * OA registers exactly 2 out-ports (fixed at compile time), so each queue's
- * reader count is stable with free slots. We're always the top reader, and slots
- * are atomically returned on unload (no leak, clean reload). See TechCodeManual §4.
+ * The tap checks native reader-slot capacity before claiming a queue. Its
+ * existing reader lifetime and OA teardown restrictions remain unchanged.
  *
  * The drain runs when /proc/.midi_ring is READ (in the reader's process context),
  * not on a timer or the shared workqueue and with no console output - a read-only
@@ -194,6 +194,7 @@ static void *port_obj;
 static uint32_t *ports_array;
 static struct proc_dir_entry *proc_midi_in;
 static struct proc_dir_entry *proc_midi_ring;
+static struct proc_dir_entry *proc_midi_ring_sources;
 static struct proc_dir_entry *proc_midi_ports;
 
 /* Guards the MIDI-IN injection target (port_obj/receive_fn). dead is set by the
@@ -233,10 +234,7 @@ static DEFINE_MUTEX(oa_call_mutex);
 
 static unsigned long out_ports;   /* resolved sMidiOutPorts (array of 4 ptrs) */
 
-/* One tapped queue. We claim our own reader slot on each and drain from our own
- * cursor; dumps and performance never overlap (a dump halts all other MIDI), so
- * draining the queues in a fixed order per read reproduces the port's transmitted
- * byte stream with no interleaving. */
+/* One tapped queue. Each queue is an independent MIDI source. */
 struct tapq {
     unsigned long ringctl;   /* CSTGMidiQueue ringCtl                    */
     unsigned long buf;       /* its data buffer                         */
@@ -257,7 +255,7 @@ static int ntaps;             /* number of queues we successfully tapped */
 #define tap_readn  oa_probe_readn
 
 /* ------------------------------------------------------------------ */
-/*  Unified MIDI OUT ring (SPSC: drain producer -> /proc/.midi_ring)   */
+/*  Unified MIDI OUT ring (one reader, raw or source-tagged)          */
 /* ------------------------------------------------------------------ */
 
 #define UNI_RING_BITS  16               /* 65536 bytes - burst headroom for multi-MB dumps */
@@ -268,6 +266,9 @@ static uint8_t  uni_ring[UNI_RING_SIZE];
 static uint32_t uni_wpos = 0;
 static uint32_t uni_rpos = 0;
 static uint32_t uni_overflow = 0;
+static int uni_tagged;
+static int uni_fault;
+static int ring_opened;
 
 /* Serializes everything that touches uni_rpos/uni_wpos: ring_fops_read (which
  * both drains the taps into the ring AND consumes from it) and ring_fops_write
@@ -406,15 +407,22 @@ static void tap_claim_slots(void)
         volatile uint8_t *rcount;
         uint8_t cur_count, idx;
         uint32_t wpos;
-        if (!t->ringctl || t->reader_idx >= 0)
+        if (!t->ringctl) {
+            if (uni_tagged) uni_fault = 1;
+            continue;
+        }
+        if (t->reader_idx >= 0)
             continue;
         rcount = (volatile uint8_t *)(t->ringctl + RC_RCOUNT);
         if (!tap_read8(t->ringctl + RC_RCOUNT, &cur_count)) {
             t->ringctl = 0;   /* confirmed gone - stop touching this tap entirely */
+            if (uni_tagged) uni_fault = 1;
             continue;
         }
-        if (cur_count >= RC_MAXREADERS)
+        if (cur_count >= RC_MAXREADERS) {
+            if (uni_tagged) uni_fault = 1;
             continue;
+        }
         /* The one deliberately-accepted raw (non-fault-safe) access in this
          * file: there is no fault-safe atomic RMW primitive, so this can't be
          * routed through probe_kernel_* the way every other touch of
@@ -424,9 +432,14 @@ static void tap_claim_slots(void)
          * oversight, since the alternative (skip tapping entirely) costs the
          * whole feature for a hazard that has not been observed in practice. */
         idx = __sync_fetch_and_add(rcount, 1);
-        if (idx >= RC_MAXREADERS) { __sync_fetch_and_sub(rcount, 1); continue; }
+        if (idx >= RC_MAXREADERS) {
+            __sync_fetch_and_sub(rcount, 1);
+            if (uni_tagged) uni_fault = 1;
+            continue;
+        }
         if (!tap_read32(t->ringctl + RC_WPOS, &wpos)) {
             __sync_fetch_and_sub(rcount, 1);
+            if (uni_tagged) uni_fault = 1;
             continue;
         }
         t->reader_idx = idx;
@@ -438,6 +451,7 @@ static void tap_claim_slots(void)
              * the inflated reader count and just retire the tap. */
             t->ringctl = 0;
             t->reader_idx = -1;
+            if (uni_tagged) uni_fault = 1;
         }
     }
 }
@@ -552,7 +566,7 @@ static void tap_release_reader(void)
  * throttle OA's real output. */
 static void tap_drain_one(struct tapq *t)
 {
-    uint32_t wpos, avail, space, used, take, done;
+    uint32_t wpos, avail, space, used, take, done, header;
 
     if (!t->ringctl || t->reader_idx < 0 || !t->buf)
         return;
@@ -562,6 +576,7 @@ static void tap_drain_one(struct tapq *t)
          * so nothing else touches it again. */
         t->ringctl = 0;
         t->reader_idx = -1;
+        if (uni_tagged) uni_fault = 1;
         return;
     }
     /* Idle fast-path: nothing new transmitted.  Return WITHOUT writing our cursor
@@ -577,6 +592,7 @@ static void tap_drain_one(struct tapq *t)
     /* If we fell more than a full buffer behind, those bytes were already refused
      * by the writer; resync to the oldest still-valid data. */
     if (avail > t->cap) {
+        if (uni_tagged) uni_fault = 1;
         t->cursor = wpos - t->cap;
         avail = t->cap;
     }
@@ -584,7 +600,11 @@ static void tap_drain_one(struct tapq *t)
     /* Bound by uni_ring free space FIRST so we never clobber unread bytes. */
     used  = uni_wpos - uni_rpos;
     space = (used < UNI_RING_SIZE) ? (UNI_RING_SIZE - used) : 0;
+    header = uni_tagged ? 3 : 0;
+    space = space > header ? space - header : 0;
     take  = (avail < space) ? avail : space;
+    if (uni_tagged && take > 65535)
+        take = 65535;
 
     /* Fault-safe, wrap-split copy.  t->buf points into the codec's ioremapped
      * region and is captured once at setup. A plain C load has no exception-table
@@ -594,12 +614,15 @@ static void tap_drain_one(struct tapq *t)
     done = 0;
     while (done < take) {
         uint32_t soff = (t->cursor + done) & t->mask;
-        uint32_t doff = (uni_wpos  + done) & UNI_RING_MASK;
+        uint32_t doff = (uni_wpos + header + done) & UNI_RING_MASK;
         uint32_t n    = take - done;
         if (n > t->cap - soff)        n = t->cap - soff;
         if (n > UNI_RING_SIZE - doff) n = UNI_RING_SIZE - doff;
         if (probe_kernel_read(uni_ring + doff, (void *)(t->buf + soff), n) != 0) {
-            uni_wpos  += done;
+            if (uni_tagged)
+                uni_fault = 1;
+            else
+                uni_wpos += done;
             t->cursor += done;
             t->ringctl = 0;   /* data region gone - retire the tap */
             t->reader_idx = -1;
@@ -607,7 +630,14 @@ static void tap_drain_one(struct tapq *t)
         }
         done += n;
     }
-    uni_wpos  += take;
+    /* Tagged records are source byte, little-endian 16-bit length, then data.
+     * The TCP helper handles records split across reads and ring wraps. */
+    if (uni_tagged && take) {
+        uni_ring[uni_wpos & UNI_RING_MASK] = (uint8_t)(t - taps);
+        uni_ring[(uni_wpos + 1) & UNI_RING_MASK] = (uint8_t)take;
+        uni_ring[(uni_wpos + 2) & UNI_RING_MASK] = (uint8_t)(take >> 8);
+    }
+    uni_wpos += take + (take ? header : 0);
     t->cursor += take;
 
     /* Reply bytes are still arriving - keep the drain window open so a long dump
@@ -622,6 +652,7 @@ static void tap_drain_one(struct tapq *t)
     /* Best-effort: drop our copy (not OA's) rather than let our backlog grow. */
     if (wpos != t->cursor) {
         uni_overflow += wpos - t->cursor;
+        if (uni_tagged) uni_fault = 1;
         t->cursor = wpos;
     }
     if (probe_kernel_write((void *)(t->ringctl + RC_RCUR0 + t->reader_idx * 4), &t->cursor, sizeof(t->cursor)) != 0) {
@@ -629,12 +660,11 @@ static void tap_drain_one(struct tapq *t)
          * tap so the next drain check doesn't touch it again. */
         t->ringctl = 0;
         t->reader_idx = -1;
+        if (uni_tagged) uni_fault = 1;
     }
 }
 
-/* Drain all tapped queues in slot order. A dump halts all other MIDI, so at most
- * one queue has data at a time - fixed-order draining reproduces the transmitted
- * stream with no cross-queue interleaving. */
+/* Drain all tapped queues; tagged mode retains their individual identities. */
 static void tap_drain(void)
 {
     int i;
@@ -644,8 +674,11 @@ static void tap_drain(void)
      * before the CPU-affinity fix (streaming crowded the RT core); with the daemon
      * pinned off that core it is being re-validated. */
     if (tap_shared) {
-        for (i = 0; i < ntaps; i++)
+        for (i = 0; i < ntaps; i++) {
+            if (uni_tagged && (!taps[i].ringctl || taps[i].reader_idx < 0))
+                uni_fault = 1;
             tap_drain_one(&taps[i]);
+        }
         return;
     }
     /* Default (dump-only) mode: outside a dump window hold NO reader slot and touch
@@ -705,6 +738,10 @@ static ssize_t ring_fops_read(struct file *file, char __user *buf,
         spin_unlock(&ring_lock);
     }
 
+    if (uni_tagged && uni_fault) {
+        ret = -EOVERFLOW;
+        goto out;
+    }
     avail = uni_wpos - uni_rpos;
     if (avail == 0) {
         ret = 0;
@@ -739,7 +776,7 @@ out:
 static ssize_t ring_fops_write(struct file *file, const char __user *buf,
                                size_t count, loff_t *ppos)
 {
-    int i;
+    int i, failed = 0;
 
     /* Same mutex as the reader (and, per its comment there, uninterruptibly):
      * this assignment to uni_rpos would otherwise be clobbered by a concurrent
@@ -748,6 +785,7 @@ static ssize_t ring_fops_write(struct file *file, const char __user *buf,
 
     spin_lock(&ring_lock);
     uni_rpos = uni_wpos;
+    uni_fault = 0;
     /* Only resync queues we currently hold a slot on.  When no dump window is open
      * reader_idx is -1 (unclaimed) and we must NOT touch the codec memory - writing
      * at RC_RCUR0 + (-1)*4 would clobber RC_WPOS, and any access here is exactly the
@@ -762,22 +800,69 @@ static ssize_t ring_fops_write(struct file *file, const char __user *buf,
             if (!tap_read32(t->ringctl + RC_WPOS, &wpos)) {
                 t->ringctl = 0;
                 t->reader_idx = -1;
+                failed = 1;
                 continue;
             }
             t->cursor = wpos;
-            probe_kernel_write((void *)(t->ringctl + RC_RCUR0 + t->reader_idx * 4), &t->cursor, sizeof(t->cursor));
+            if (probe_kernel_write((void *)(t->ringctl + RC_RCUR0 + t->reader_idx * 4), &t->cursor, sizeof(t->cursor)))
+                failed = 1;
         }
+    if (uni_tagged && failed)
+        uni_fault = 1;
     spin_unlock(&ring_lock);
     mutex_unlock(&ring_io_mutex);
-    return (ssize_t)count;
+    return (uni_tagged && failed) ? -EIO : (ssize_t)count;
+}
+
+static int ring_open_mode(int tagged)
+{
+    int ret = 0;
+    mutex_lock(&ring_io_mutex);
+    if (ring_opened)
+        ret = -EBUSY;
+    else {
+        ring_opened = 1;
+        uni_tagged = tagged;
+        uni_fault = 0;
+        uni_rpos = uni_wpos;
+    }
+    mutex_unlock(&ring_io_mutex);
+    return ret;
+}
+
+static int ring_open(struct inode *inode, struct file *file)
+{
+    return ring_open_mode(0);
+}
+
+static int tagged_ring_open(struct inode *inode, struct file *file)
+{
+    return ring_open_mode(1);
+}
+
+static int ring_release(struct inode *inode, struct file *file)
+{
+    mutex_lock(&ring_io_mutex);
+    ring_opened = 0;
+    mutex_unlock(&ring_io_mutex);
+    return 0;
 }
 
 static const struct file_operations ring_fops = {
     .owner = THIS_MODULE,
+    .open = ring_open,
+    .release = ring_release,
     .read  = ring_fops_read,
     .write = ring_fops_write,
 };
 
+static const struct file_operations tagged_ring_fops = {
+    .owner = THIS_MODULE,
+    .open = tagged_ring_open,
+    .release = ring_release,
+    .read = ring_fops_read,
+    .write = ring_fops_write,
+};
 /* ------------------------------------------------------------------ */
 /*  /proc/.midi_ports - diagnostic                                     */
 /* ------------------------------------------------------------------ */
@@ -1114,6 +1199,10 @@ static void midi_setup(struct work_struct *work)
         if (proc_midi_ring)
             proc_midi_ring->proc_fops = &ring_fops;
 
+        proc_midi_ring_sources = create_proc_entry(".midi_ring_sources", 0600, NULL);
+        if (proc_midi_ring_sources)
+            proc_midi_ring_sources->proc_fops = &tagged_ring_fops;
+
         proc_midi_ports = create_proc_entry(".midi_ports", 0444, NULL);
         if (proc_midi_ports)
             proc_midi_ports->read_proc = ports_read_proc;
@@ -1157,6 +1246,8 @@ static void __exit midi_bridge_exit(void)
         remove_proc_entry(".midi_ports", NULL);
     if (proc_midi_ring)
         remove_proc_entry(".midi_ring", NULL);
+    if (proc_midi_ring_sources)
+        remove_proc_entry(".midi_ring_sources", NULL);
     if (proc_midi_in)
         remove_proc_entry(".midi_in", NULL);
 

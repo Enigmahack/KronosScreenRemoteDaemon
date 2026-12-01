@@ -34,6 +34,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdint.h>
+#include "midi_source_merge.h"
 
 #ifndef SO_SNDBUFFORCE
 #define SO_SNDBUFFORCE 32   /* set SO_SNDBUF past wmem_max (needs CAP_NET_ADMIN/root) */
@@ -86,11 +87,19 @@ static void broadcast(const uint8_t *buf, int len)
 struct midi_out_reader {
     int ring_fd;
     int valid;
+    int tagged;
 };
 
 static int setup_midi_out(struct midi_out_reader *r) {
     memset(r, 0, sizeof(*r));
-    r->ring_fd = open("/proc/.midi_ring", O_RDWR);
+    r->ring_fd = open("/proc/.midi_ring_sources", O_RDWR);
+    if (r->ring_fd >= 0)
+        r->tagged = 1;
+    else if (errno == ENOENT) {
+        r->ring_fd = open("/proc/.midi_ring", O_RDWR);
+        if (r->ring_fd >= 0)
+            fprintf(stderr, "midi_tcp: legacy MIDI capture has no source framing\n");
+    }
     if (r->ring_fd < 0) {
         if (debug) fprintf(stderr, "MIDI Out: /proc/.midi_ring unavailable\n");
         return -1;
@@ -299,6 +308,11 @@ static void parser_feed(struct midi_parser *p, uint8_t b)
     }
 }
 
+static void parser_emit(void *opaque, uint8_t byte)
+{
+    parser_feed((struct midi_parser *)opaque, byte);
+}
+
 /* ------------------------------------------------------------------ */
 /*  main                                                                */
 /* ------------------------------------------------------------------ */
@@ -317,6 +331,9 @@ int main(int argc, char *argv[]) {
      * the live RTAI task map; a fixed {0,1} is right on a Kronos but puts this
      * poller on the OA control-task core (CPU0) on a Nautilus. */
     struct midi_parser parser;
+    static struct midi_source_merge source_merge;
+    struct midi_source_records source_records;
+    int discard_after_fault = 0;
     uint8_t buf[4096];
 
     while ((opt = getopt(argc, argv, "p:ds")) != -1) {
@@ -360,6 +377,8 @@ int main(int argc, char *argv[]) {
     }
 
     parser_init(&parser);
+    midi_source_merge_init(&source_merge);
+    memset(&source_records, 0, sizeof(source_records));
 
     fprintf(stderr, "midi_tcp: listening on port %d%s (hub, max %d clients) "
             "[sysex-streaming flush=%d]\n",
@@ -446,6 +465,9 @@ int main(int argc, char *argv[]) {
                             fprintf(stderr, "warning: can't open /proc/.midi_in\n");
                         reset_midi_out(&midi_out);
                         parser_init(&parser);
+                        midi_source_merge_init(&source_merge);
+                        memset(&source_records, 0, sizeof(source_records));
+                        discard_after_fault = 0;
                     }
 
                     client_fds[slot] = new_fd;
@@ -500,18 +522,46 @@ int main(int argc, char *argv[]) {
         }
 
         /* Outbound MIDI from Kronos -> parse -> broadcast to all clients. */
-        if (num_clients > 0) {
+        if (num_clients > 0 || discard_after_fault) {
             int n = read_midi_out(&midi_out, buf, sizeof(buf));
-            int j;
+            int j, capture_fault = 0;
             parser.saw_sysex = 0;
-            for (j = 0; j < n; j++)
-                parser_feed(&parser, buf[j]);
+            if (num_clients > 0 && midi_out.tagged) {
+                if (n < 0 && errno != EINTR && errno != EAGAIN)
+                    capture_fault = 1;
+                else if (n > 0 &&
+                         midi_source_records_feed(&source_records, &source_merge,
+                                                  buf, (size_t)n, parser_emit, &parser) < 0)
+                    capture_fault = 1;
+            } else if (num_clients > 0) {
+                for (j = 0; j < n; j++)
+                    parser_feed(&parser, buf[j]);
+            } else if (n < 0 && errno == EOVERFLOW) {
+                reset_midi_out(&midi_out);
+            }
+            if (capture_fault) {
+                fprintf(stderr, "midi_tcp: MIDI source capture failed; disconnecting clients\n");
+                for (j = 0; j < MAX_CLIENTS; j++) {
+                    if (client_fds[j] >= 0) {
+                        close(client_fds[j]);
+                        client_fds[j] = -1;
+                    }
+                }
+                num_clients = 0;
+                if (midi_fd >= 0) { close(midi_fd); midi_fd = -1; }
+                reset_midi_out(&midi_out);
+                parser_init(&parser);
+                midi_source_merge_init(&source_merge);
+                memset(&source_records, 0, sizeof(source_records));
+                discard_after_fault = 1;
+                fast_polls = 300;
+            }
             /* SysEx in this read (or still open across it) = a dump is flowing:
              * stay at 1 ms for ~0.3 s past the last byte so the whole burst drains
              * fast.  Anything else is performance traffic: ~0.3 s at the warm
              * rate.  Then idle-slow. */
             if (n > 0) {
-                if (parser.saw_sysex || parser.in_sysex)
+                if (discard_after_fault || parser.saw_sysex || parser.in_sysex)
                     fast_polls = 300;
                 else
                     warm_polls = WARM_POLLS;

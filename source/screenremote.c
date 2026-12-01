@@ -171,7 +171,7 @@
 #define KBD_EV_KEY  1
 
 /*  Version */
-#define SCREENREMOTE_VERSION "3.1.5"
+#define SCREENREMOTE_VERSION "3.1.6"
 #ifndef BUILD_ID
 #define BUILD_ID "dev"
 #endif
@@ -5708,6 +5708,7 @@ static struct timespec sysex_t0;                /* capture start time           
 #define SYSEX_TAIL_TIMEOUT_MS     1000
 
 static void sysex_finish(void);
+static void sysex_capture_failed(void);
 
 /* Bring up the loopback interface via ioctl.  midi_tcp listens on 127.0.0.1,
  * which the Kronos does not configure by default.  Done with ioctl rather than
@@ -5762,7 +5763,7 @@ static void start_midi_capture(int wait_iters)
      * or the main loop's respawn check reaping first). */
     if ((midi_capture_reap_exited() || midi_cap_pid <= 0) && midi_cap_fd >= 0) {
         if (sysex_pending)
-            sysex_finish();
+            sysex_capture_failed();
         close(midi_cap_fd);
         midi_cap_fd = -1;
     }
@@ -5857,9 +5858,8 @@ static void sysex_send_response(void)
     }
 }
 
-static void sysex_finish(void)
+static void sysex_cleanup(void)
 {
-    sysex_send_response();
     /* Close one-shot fd; persistent ctrl_fd stays open */
     if (sysex_resp_fd >= 0 && sysex_resp_fd != ctrl_fd)
         close(sysex_resp_fd);
@@ -5867,6 +5867,20 @@ static void sysex_finish(void)
     sysex_pending    = 0;
     sysex_cap_offset = 0;
     sysex_in_f0      = 0;
+}
+
+static void sysex_finish(void)
+{
+    sysex_send_response();
+    sysex_cleanup();
+}
+
+static void sysex_capture_failed(void)
+{
+    if (sysex_resp_fd >= 0)
+        write_all(sysex_resp_fd, "ERR MIDI_CAPTURE_LOST\n",
+                  sizeof("ERR MIDI_CAPTURE_LOST\n") - 1);
+    sysex_cleanup();
 }
 
 /* The ONE way to close the persistent ctrl socket.  A SYSEX issued over a
@@ -5904,9 +5918,7 @@ static void ctrl_fd_close(void)
  *   - a permanently-readable dead fd left in the select set spins the main loop
  *     at 100% CPU (select() returns immediately on EOF every iteration), so the
  *     fd MUST leave the set - close it and drop midi_cap_fd to -1;
- *   - any in-flight SysEx capture can never complete now, so finish it so the
- *     waiting client gets its captured-so-far bytes or ERR TIMEOUT instead of
- *     hanging until its own socket timeout;
+ *   - an in-flight SysEx capture must fail rather than return partial bytes;
  *   - reap the child so it doesn't linger as a zombie.
  * MIDI *injection* (midi_in_fd -> /proc/.midi_in) is a wholly separate path and
  * keeps working; SYSEX/capture just report unavailable (ERR SYSEX_FAIL, and
@@ -5915,7 +5927,7 @@ static void ctrl_fd_close(void)
 static void midi_capture_down(void)
 {
     if (sysex_pending)
-        sysex_finish();
+        sysex_capture_failed();
     if (midi_cap_fd >= 0) { close(midi_cap_fd); midi_cap_fd = -1; }
     if (midi_cap_pid > 0) {
         kill(midi_cap_pid, SIGTERM);
