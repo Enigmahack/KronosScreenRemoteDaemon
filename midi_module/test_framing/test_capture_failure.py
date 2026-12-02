@@ -29,6 +29,7 @@ harness = r"""
 #include <unistd.h>
 static int sysex_pending, sysex_resp_fd, sysex_cap_offset, sysex_in_f0;
 static int ctrl_fd, midi_cap_fd, midi_cap_pid;
+static int midi_owner_fd = -1, midi_owner_dirty;
 static void write_all(int fd, const char *s, size_t n) {
     assert(write(fd, s, n) == (ssize_t)n);
 }

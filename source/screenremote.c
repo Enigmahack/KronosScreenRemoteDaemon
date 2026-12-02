@@ -449,6 +449,8 @@ static int kbd_fd   = -1;  /* fd to physical USB keyboard evdev node (fallback) 
 static int midi_in_fd    = -1;  /* fd to /proc/.midi_in (MIDI injection) */
 static int midi_cap_fd   = -1;  /* TCP socket to midi_tcp child on localhost */
 static pid_t midi_cap_pid = -1;
+static int midi_owner_fd = -1;
+static int midi_owner_dirty = 0;
 static int g_midi_loaded = 0;
 static int g_midi_load_pending = 0;  /* 1 = load midi_bridge once EVA UI is up */
 /* Calibration mode: if /korg/rw/screenremote/.fbcurve exists at startup, log the
@@ -666,6 +668,44 @@ static const struct rtf5_btn_def *rtf5_find_btn(const char *name)
  * see the ctrl accept path).  0 = no stream client connected (all ownership
  * checks fail closed). */
 static uint32_t g_ctrl_allowed_ip = 0;
+
+static void midi_publish_owner(void)
+{
+    ssize_t n;
+    if (midi_owner_fd < 0 || !midi_owner_dirty)
+        return;
+    n = write(midi_owner_fd, &g_ctrl_allowed_ip, sizeof(g_ctrl_allowed_ip));
+    if (n == (ssize_t)sizeof(g_ctrl_allowed_ip)) {
+        midi_owner_dirty = 0;
+    } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        return;
+    } else {
+        fprintf(stderr, "screenremote: MIDI owner pipe failed\n");
+        close(midi_owner_fd);
+        midi_owner_fd = -1;
+        midi_owner_dirty = 0;
+        if (midi_cap_pid > 0) kill(midi_cap_pid, SIGTERM);
+    }
+}
+
+static void set_control_owner(uint32_t ip)
+{
+    if (g_ctrl_allowed_ip == ip)
+        return;
+    if (midi_owner_fd >= 0 && midi_owner_dirty) {
+        midi_publish_owner();
+        if (midi_owner_dirty) {
+            fprintf(stderr, "screenremote: MIDI owner pipe stalled\n");
+            close(midi_owner_fd);
+            midi_owner_fd = -1;
+            midi_owner_dirty = 0;
+            if (midi_cap_pid > 0) kill(midi_cap_pid, SIGTERM);
+        }
+    }
+    g_ctrl_allowed_ip = ip;
+    midi_owner_dirty = 1;
+    midi_publish_owner();
+}
 
 /* IP that established the current persistent ctrl_fd (CTRL_PERSIST), captured
  * once at accept time. handle_ctrl_persistent_data() services ctrl_fd on every
@@ -5745,6 +5785,8 @@ static int midi_capture_reap_exited(void)
     r = waitpid(midi_cap_pid, &status, WNOHANG);
     if (r == midi_cap_pid || (r < 0 && errno == ECHILD)) {
         midi_cap_pid = -1;
+        if (midi_owner_fd >= 0) { close(midi_owner_fd); midi_owner_fd = -1; }
+        midi_owner_dirty = 0;
         return 1;
     }
     return 0;
@@ -5774,25 +5816,47 @@ static void start_midi_capture(int wait_iters)
      * never connected (e.g. the boot-time connect loop lost a slow exec),
      * skip straight to the connect retry below. */
     if (midi_cap_pid <= 0) {
+        int owner_pipe[2], flags;
         extract_ko(MIDI_TCP_BIN, midi_tcp_bin, midi_tcp_bin_len);
         chmod(MIDI_TCP_BIN, 0755);
 
         /* Ensure loopback is up - Kronos doesn't configure it by default */
         bring_up_loopback();
 
+        if (pipe(owner_pipe) < 0)
+            return;
+        flags = fcntl(owner_pipe[1], F_GETFL, 0);
+        if (owner_pipe[0] >= FD_SETSIZE || flags < 0 ||
+                fcntl(owner_pipe[1], F_SETFL, flags | O_NONBLOCK) < 0) {
+            close(owner_pipe[0]);
+            close(owner_pipe[1]);
+            return;
+        }
+        set_cloexec(owner_pipe[1]);
         pid = fork();
-        if (pid < 0) return;
+        if (pid < 0) {
+            close(owner_pipe[0]);
+            close(owner_pipe[1]);
+            return;
+        }
 
         if (pid == 0) {
+            char owner_arg[16];
+            close(owner_pipe[1]);
+            snprintf(owner_arg, sizeof(owner_arg), "%d", owner_pipe[0]);
             /* Inherit the CPU affinity (off the RT cores) but NOT the daemon's
              * nice 10 - the MIDI relay should win scheduling ties against our
              * own frame-encode bursts on the shared core, not lose them. */
             setpriority(PRIO_PROCESS, 0, 0);
-            execl(MIDI_TCP_BIN, "midi_tcp", "-s", NULL);
+            execl(MIDI_TCP_BIN, "midi_tcp", "-s", "-o", owner_arg, NULL);
             _exit(127);
         }
 
+        close(owner_pipe[0]);
         midi_cap_pid = pid;
+        midi_owner_fd = owner_pipe[1];
+        midi_owner_dirty = 1;
+        midi_publish_owner();
         fprintf(stderr, "screenremote: midi_tcp pid=%d port=%d\n",
                 (int)pid, MIDI_TCP_PORT);
     }
@@ -5929,6 +5993,8 @@ static void midi_capture_down(void)
     if (sysex_pending)
         sysex_capture_failed();
     if (midi_cap_fd >= 0) { close(midi_cap_fd); midi_cap_fd = -1; }
+    if (midi_owner_fd >= 0) { close(midi_owner_fd); midi_owner_fd = -1; }
+    midi_owner_dirty = 0;
     if (midi_cap_pid > 0) {
         kill(midi_cap_pid, SIGTERM);
         waitpid(midi_cap_pid, NULL, 0);
@@ -8268,6 +8334,7 @@ int main(void)
         int maxfd, r, client_just_connected = 0;
 
         if (g_exit) break;
+        midi_publish_owner();
 
         /* No per-tick refresh of the Nautilus 8-bit shadow here: every reader
          * of fb1_map pulls its own through fb1_shadow_sync(). */
@@ -8516,7 +8583,7 @@ int main(void)
                 if (handshake.fd >= 0) stream_handshake_close(&handshake, "incomplete hello");
                 ctrl_fd_close();
                 shadow_valid      = 0;
-                g_ctrl_allowed_ip = 0;
+                set_control_owner(0);
                 g_si_prev_valid   = 0;
 
                 if (stream_listen >= 0) { close(stream_listen); stream_listen = -1; }
@@ -8613,7 +8680,7 @@ int main(void)
             int r = v3_update(client_fd, v3_pull_pending == 0xFF, v3_pull_pending == 0xFE);
             if (r < 0) {
                 close(client_fd); client_fd = -1; v3_pull_pending = 0;
-                g_ctrl_allowed_ip = 0;
+                set_control_owner(0);
             } else if (r == 1) {
                 v3_pull_pending = 0;
             }
@@ -8637,7 +8704,7 @@ int main(void)
                      * deferral (0) leaves the change pending for the next tick. */
                     if (v3_update(client_fd, 0, 0) < 0) {
                         close(client_fd); client_fd = -1; v3_shadow_valid = 0;
-                        g_ctrl_allowed_ip = 0;
+                        set_control_owner(0);
                     }
                 } else if (shadow_valid && !g_boot_active && fb_w <= BOOT_BAR_MAX_FB_W) {
                     /* Steady state: diff row by row, touch only what changed
@@ -8650,7 +8717,7 @@ int main(void)
                         g_diff_idle = 0;
                         if (!send_ok) {
                             close(client_fd); client_fd = -1; shadow_valid = 0;
-                            g_ctrl_allowed_ip = 0;
+                            set_control_owner(0);
                         } else {
                             /* Only the dirty span was sent: fold it into shadow. */
                             memcpy(shadow  + (size_t)first_row * fb_w,
@@ -8675,7 +8742,7 @@ int main(void)
                     }
                     if (!send_ok) {
                         close(client_fd); client_fd = -1; shadow_valid = 0;
-                        g_ctrl_allowed_ip = 0;
+                        set_control_owner(0);
                     } else {
                         /* Swap staging -> shadow: shadow now holds the sent frame. */
                         uint8_t *tmp = shadow; shadow = staging; staging = tmp;
@@ -8842,7 +8909,7 @@ int main(void)
                     v3_shadow_valid = 0;
                     v3_pull_pending = 0;
                     client_fd = new_fd;
-                    g_ctrl_allowed_ip = handshake.peer.sin_addr.s_addr;
+                    set_control_owner(handshake.peer.sin_addr.s_addr);
                     clock_gettime(CLOCK_MONOTONIC, &last_frame);
                     client_just_connected = 1;
                     g_diff_idle = 0;   /* a new session starts at the full diff rate */
@@ -8855,13 +8922,13 @@ int main(void)
                          * as tokens accrue - nothing is lost. */
                         if (client_mode == MODE_CHANGE && v3_update(client_fd, 1, 0) < 0) {
                             close(client_fd); client_fd = -1;
-                            g_ctrl_allowed_ip = 0;
+                            set_control_owner(0);
                         }
                     } else if (client_mode == MODE_CHANGE) {
                         capture_to_staging();
                         if (send_frame_buf(client_fd, staging) < 0) {
                             close(client_fd); client_fd = -1;
-                            g_ctrl_allowed_ip = 0;
+                            set_control_owner(0);
                         } else {
                             uint8_t *tmp = shadow; shadow = staging; staging = tmp;
                             shadow_valid = 1;
@@ -9019,18 +9086,18 @@ int main(void)
                 int r = v3_update(client_fd, cmd == 0xFF, cmd == 0xFE);
                 if (r < 0) {
                     close(client_fd); client_fd = -1;
-                    g_ctrl_allowed_ip = 0;
+                    set_control_owner(0);
                 } else if (r == 0) {
                     v3_pull_pending = cmd;
                 }
             } else if (n == 1 && cmd == 0xFF) {
                 if (send_frame(client_fd) < 0) {
                     close(client_fd); client_fd = -1;
-                    g_ctrl_allowed_ip = 0;
+                    set_control_owner(0);
                 }
             } else {
                 close(client_fd); client_fd = -1;
-                g_ctrl_allowed_ip = 0;
+                set_control_owner(0);
                 fprintf(stderr, "screenremote: client disconnected\n");
             }
         }
@@ -9063,6 +9130,7 @@ int main(void)
     if (kbd_fd   >= 0) { ioctl(kbd_fd, UI_DEV_DESTROY); close(kbd_fd); kbd_fd = -1; }
     if (midi_in_fd  >= 0) { close(midi_in_fd);  midi_in_fd = -1; }
     if (midi_cap_fd >= 0) { close(midi_cap_fd); midi_cap_fd = -1; }
+    if (midi_owner_fd >= 0) { close(midi_owner_fd); midi_owner_fd = -1; }
     if (midi_cap_pid > 0) { kill(midi_cap_pid, SIGTERM); waitpid(midi_cap_pid, NULL, 0); }
     unload_our_modules();
     fb0_close();

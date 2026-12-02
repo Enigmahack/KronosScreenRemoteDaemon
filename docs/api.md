@@ -31,7 +31,7 @@
 | TCP | 7373 | Yes (`stream_port` in config) | Framebuffer stream |
 | TCP | 7374 | Yes (`ctrl_port` in config) | Remote control |
 | UDP | 7372 | No | LAN discovery |
-| TCP | 9875 | No | MIDI bridge; hub mode, up to 8 clients, no auth required; see [Section 8](#8-midi-bridge---port-9875) |
+| TCP | 9875 | No | MIDI bridge; one external client, no auth required; see [Section 8](#8-midi-bridge---port-9875) |
 
 The daemon binds the stream and control ports to the first usable LAN IPv4 address it finds (skipping loopback; a link-local 169.254.x.x address is used only when no other address is available, e.g. a direct cable to a host with no DHCP). If no LAN interface is up, it waits and retries every 5 seconds. The UDP discovery socket always binds to `INADDR_ANY`.
 
@@ -1406,11 +1406,13 @@ Response: MIDI_LOADED=<0|1>\n
 
 ## 8. MIDI bridge - port 9875
 
-The MIDI bridge is a standalone TCP service (`midi_tcp` subprocess) that runs alongside the main daemon. Unlike the stream and control ports it requires **no authentication** and is accessible from any host on the network.
+The MIDI bridge is a standalone TCP service (`midi_tcp` subprocess) that runs alongside the main daemon. Unlike the stream and control ports it requires **no authentication**; admission is subject to the connection and IP restrictions below.
 
 ### 8.1 Connection
 
-Connect to TCP port 9875. The port is not configurable. Up to 8 clients may be connected simultaneously; connections beyond that limit are rejected with no response. `TCP_NODELAY` is set on all client sockets.
+Connect to TCP port 9875. The port is not configurable. One external MIDI connection is allowed; another is rejected without disturbing the existing connection. One separate connection from `127.0.0.1` is reserved for the daemon's own capture. `TCP_NODELAY` is set on accepted sockets.
+
+While a screen stream is connected, the external MIDI peer must have the same IP address as that stream's owner. When a different screen owner takes over, an external MIDI connection from another IP is closed. Owner changes propagate asynchronously to the MIDI subprocess, so enforcement is not instantaneous. Without a screen stream, one standalone MIDI connection is allowed. IP matching is not authentication and cannot distinguish applications behind the same IP.
 
 ### 8.2 Outbound - Kronos MIDI output -> client
 
@@ -1473,16 +1475,16 @@ Requests are injected into the Kronos's **USB** input port, so the Kronos routes
 
 Maximum single write: 4096 bytes (kernel module buffer limit). Larger payloads must be split across multiple writes.
 
-### 8.4 Hub semantics
+### 8.4 Single-client semantics
 
-All connected clients share the same single input and output channel:
+The external client and daemon's internal loopback capture share one input and output channel:
 
-- Kronos MIDI output is broadcast to **all** connected clients simultaneously via `send(..., MSG_DONTWAIT)`. A blocked or slow client does not affect delivery to other clients (the send is non-blocking; data to a full-buffer client is dropped for that delivery). Each client socket is given a **256 KB send buffer** (`SO_SNDBUF`) so a momentary client stall cannot fill the buffer and drop a chunk in the middle of a large SysEx dump.
-- MIDI injected by any client is delivered to the Kronos. Other clients do **not** receive an echo of injected data unless the Kronos itself echoes it back as MIDI output.
+- MIDI output is forwarded to both connections with `send(..., MSG_DONTWAIT)`. Each socket requests a **256 KB send buffer**. A short or failed send closes that connection rather than silently dropping bytes from a SysEx stream.
+- MIDI injected by either connection is delivered to the instrument. Injected data is echoed only if the instrument itself emits it as MIDI output.
 
 ### 8.5 Ring cursor reset
 
-The ring cursor is reset (pre-connection buffered data discarded) when the **first** client connects to an otherwise empty hub. Clients that connect while others are already active begin receiving from the current write position and may receive mid-message data if they arrive during an active capture burst. Clients should implement standard MIDI re-sync logic (scan forward for the next status byte with bit 7 set if the first byte received is a data byte).
+The ring cursor is reset (pre-connection buffered data discarded) when the **first** connection arrives. An external client connecting while the daemon's internal capture is already active begins at the current write position and may receive mid-message data if it arrives during a capture burst. Clients should implement standard MIDI re-sync logic (scan forward for the next status byte with bit 7 set if the first byte received is a data byte).
 
 ### 8.6 Retrieving program & combi names (Kronos SysEx notes)
 
@@ -1824,7 +1826,7 @@ Every authentication attempt (success or failure) is appended to `/korg/rw/scree
 | MIDI_SEND CC throttle tracked controllers | 32 | Concurrent (status, controller) pairs tracked; a 33rd distinct controller bypasses throttling |
 | SysEx capture buffer (`SYSEX` command) | 65536 bytes | Max response for a single `SYSEX` command; larger objects must be collected off the MIDI bridge stream (Section 8), which has no cap |
 | SysEx capture timeout | ~5 seconds | Initial 5 s recv timeout, then 1 s for trailing data |
-| MIDI bridge max clients | 8 | Connections beyond this are rejected with no response |
+| MIDI bridge max clients | 1 external + 1 internal loopback | Additional connections are rejected; an active stream owner restricts external MIDI by peer IP |
 | MIDI bridge SysEx stream chunk | 1024 bytes | SysEx is flushed to clients in <=1 KB chunks; large objects (e.g. a ~79 KB Set List) stream with no total size cap |
 | MIDI bridge output ring | 65536 bytes | Kernel ring buffer guarded by a spinlock (`ring_lock`, taken on every read at ~1 kHz in the default `tap_shared=1` mode) plus a mutex (`ring_io_mutex`) that serialises concurrent readers so they cannot corrupt the cursor; drops only on genuine overflow (unread data preserved); the overflow byte count is the `overflow` field of `/proc/.midi_ports` |
 | MIDI bridge client send buffer | 262144 bytes | `SO_SNDBUF` per client socket, so a stalled client can't drop a chunk mid-dump |

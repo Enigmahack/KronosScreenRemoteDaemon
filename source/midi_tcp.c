@@ -1,25 +1,25 @@
 /*
- * midi_tcp - TCP MIDI bridge for Korg Kronos (hub mode)
+ * midi_tcp - TCP MIDI bridge for Korg Kronos and Nautilus
  *
  * Listens on TCP port 9875 (same as Korg's MIDID).
  * Inbound:  TCP -> /proc/.midi_in (kernel module injection)
  * Outbound: /proc/.midi_ring -> TCP
  *
- * MIDI output is broadcast to ALL connected TCP clients simultaneously.  Channel
- * and system-common messages are parsed and broadcast whole; real-time bytes pass
+ * MIDI output is sent to the daemon's loopback capture and one external client.
+ * Channel and system-common messages are parsed and sent whole; real-time bytes pass
  * through immediately.  SysEx is the exception: it is STREAMED in <=1 KB chunks
  * (and flushed again at F7) rather than buffered whole, so an arbitrarily large
  * object - a full Set List dump is ~79 KB - crosses the bridge with no size cap
  * and a client's activity/keepalive stays fed through a multi-second transfer;
- * clients reassemble F0..F7 across chunk boundaries (see parser_feed).  Up to
- * MAX_CLIENTS simultaneous connections are supported.  MIDI input received from
- * any client is injected into the Kronos; clients are independent and see each
- * other's injected data only if the Kronos echoes it back.
+ * clients reassemble F0..F7 across chunk boundaries (see parser_feed).  When
+ * screenremote supplies its current stream owner, only that host may connect
+ * externally; a new stream owner revokes a different external MIDI client.
  *
- * Usage: midi_tcp [-p port] [-d] [-s]
+ * Usage: midi_tcp [-p port] [-d] [-s] [-o owner_fd]
  *   -p port  TCP port (default 9875)
  *   -d       debug output
  *   -s       don't daemonize
+ *   -o fd    read stream-owner IPv4 addresses from this inherited pipe
  */
 
 #include <stdio.h>
@@ -40,7 +40,10 @@
 #define SO_SNDBUFFORCE 32   /* set SO_SNDBUF past wmem_max (needs CAP_NET_ADMIN/root) */
 #endif
 
-#define MAX_CLIENTS 8
+#define MAX_CLIENTS 2
+#define INTERNAL_CLIENT 0
+#define EXTERNAL_CLIENT 1
+#define LISTEN_BACKLOG 8
 
 /* Drain cadence for non-SysEx MIDI out (see the main loop's adaptive timeout). */
 #define WARM_POLL_US 5000   /* 200 Hz */
@@ -52,10 +55,11 @@ static volatile int running = 1;
 static void sighandler(int sig) { running = 0; }
 
 /* ------------------------------------------------------------------ */
-/*  Hub state                                                           */
+/*  Client state                                                        */
 /* ------------------------------------------------------------------ */
 
 static int client_fds[MAX_CLIENTS];
+static uint32_t client_ips[MAX_CLIENTS];
 static int num_clients = 0;
 static int midi_fd = -1;
 
@@ -323,6 +327,8 @@ int main(int argc, char *argv[]) {
     int opt;
     int server_fd;
     int i;
+    int owner_fd = -1;
+    uint32_t owner_ip = 0;
     struct sockaddr_in addr;
     struct midi_out_reader midi_out;
 
@@ -336,11 +342,21 @@ int main(int argc, char *argv[]) {
     int discard_after_fault = 0;
     uint8_t buf[4096];
 
-    while ((opt = getopt(argc, argv, "p:ds")) != -1) {
+    while ((opt = getopt(argc, argv, "p:dso:")) != -1) {
         switch (opt) {
         case 'p': port = atoi(optarg); break;
         case 'd': debug = 1; break;
         case 's': foreground = 1; break;
+        case 'o': owner_fd = atoi(optarg); break;
+        }
+    }
+
+    if (owner_fd >= 0) {
+        int flags = fcntl(owner_fd, F_GETFL, 0);
+        if (owner_fd >= FD_SETSIZE || flags < 0 ||
+                fcntl(owner_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            fprintf(stderr, "midi_tcp: invalid owner pipe\n");
+            return 1;
         }
     }
 
@@ -369,7 +385,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    if (listen(server_fd, MAX_CLIENTS) < 0) { perror("listen"); return 1; }
+    if (listen(server_fd, LISTEN_BACKLOG) < 0) { perror("listen"); return 1; }
 
     if (!foreground) {
         if (fork() > 0) _exit(0);
@@ -380,9 +396,9 @@ int main(int argc, char *argv[]) {
     midi_source_merge_init(&source_merge);
     memset(&source_records, 0, sizeof(source_records));
 
-    fprintf(stderr, "midi_tcp: listening on port %d%s (hub, max %d clients) "
+    fprintf(stderr, "midi_tcp: listening on port %d%s (one external client) "
             "[sysex-streaming flush=%d]\n",
-            port, midi_out.valid ? " (midi_ring)" : " (no MIDI out)", MAX_CLIENTS,
+            port, midi_out.valid ? " (midi_ring)" : " (no MIDI out)",
             SYSEX_FLUSH_AT);
 
     int fast_polls = 0;   /* >0 = poll /proc/.midi_ring at 1 ms; re-armed on SysEx flow */
@@ -394,6 +410,10 @@ int main(int argc, char *argv[]) {
 
         FD_ZERO(&rfds);
         FD_SET(server_fd, &rfds);
+        if (owner_fd >= 0) {
+            FD_SET(owner_fd, &rfds);
+            if (owner_fd > maxfd) maxfd = owner_fd;
+        }
         for (i = 0; i < MAX_CLIENTS; i++) {
             if (client_fds[i] >= 0) {
                 FD_SET(client_fds[i], &rfds);
@@ -429,20 +449,48 @@ int main(int argc, char *argv[]) {
             break;
         }
 
-        /* New connection: add to first available slot, or reject if hub is full. */
+        if (owner_fd >= 0 && FD_ISSET(owner_fd, &rfds)) {
+            uint32_t next;
+            ssize_t n;
+            int changed = 0;
+            while ((n = read(owner_fd, &next, sizeof(next))) == (ssize_t)sizeof(next)) {
+                owner_ip = next;
+                changed = 1;
+                if (owner_ip != 0 && client_fds[EXTERNAL_CLIENT] >= 0 &&
+                        client_ips[EXTERNAL_CLIENT] != owner_ip) {
+                    close(client_fds[EXTERNAL_CLIENT]);
+                    client_fds[EXTERNAL_CLIENT] = -1;
+                    num_clients--;
+                    if (num_clients == 0 && midi_fd >= 0) {
+                        close(midi_fd);
+                        midi_fd = -1;
+                    }
+                }
+            }
+            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
+                    n > 0) {
+                fprintf(stderr, "midi_tcp: owner pipe closed or invalid\n");
+                break;
+            }
+            if (changed) {
+                /* Rebuild select's fd set after revoking a socket. */
+                continue;
+            }
+        }
+
+        /* Reserve one slot each for internal capture and the external client. */
         if (FD_ISSET(server_fd, &rfds)) {
             struct sockaddr_in caddr;
             socklen_t clen = sizeof(caddr);
             int new_fd = accept(server_fd, (struct sockaddr *)&caddr, &clen);
             if (new_fd >= 0) {
-                int slot = -1;
-                for (i = 0; i < MAX_CLIENTS; i++) {
-                    if (client_fds[i] < 0) { slot = i; break; }
-                }
-                if (slot < 0) {
-                    /* Hub full - reject connection */
+                int slot = ntohl(caddr.sin_addr.s_addr) == INADDR_LOOPBACK
+                    ? INTERNAL_CLIENT : EXTERNAL_CLIENT;
+                if (client_fds[slot] >= 0 ||
+                        (slot == EXTERNAL_CLIENT && owner_ip != 0 &&
+                         caddr.sin_addr.s_addr != owner_ip)) {
                     close(new_fd);
-                    if (debug) fprintf(stderr, "hub full, rejected connection\n");
+                    if (debug) fprintf(stderr, "MIDI client rejected\n");
                 } else {
                     int nodelay = 1;
                     setsockopt(new_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
@@ -471,6 +519,7 @@ int main(int argc, char *argv[]) {
                     }
 
                     client_fds[slot] = new_fd;
+                    client_ips[slot] = caddr.sin_addr.s_addr;
                     num_clients++;
 
                     if (debug)
