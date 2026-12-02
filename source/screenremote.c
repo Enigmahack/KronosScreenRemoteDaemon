@@ -171,7 +171,7 @@
 #define KBD_EV_KEY  1
 
 /*  Version */
-#define SCREENREMOTE_VERSION "3.1.6"
+#define SCREENREMOTE_VERSION "3.1.7"
 #ifndef BUILD_ID
 #define BUILD_ID "dev"
 #endif
