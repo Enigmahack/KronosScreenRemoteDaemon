@@ -19,6 +19,10 @@ test:
 	python3 test_framing/test_bridge_replay.py
 	python3 test_framing/test_tcp_integration.py
 	python3 test_framing/test_capture_failure.py
+	python3 test_framing/test_single_client.py
+	python3 test_framing/test_owner_publish.py
+	python3 test_framing/test_owner_lifecycle.py
+	python3 test_framing/test_close_log.py
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(PWD) clean

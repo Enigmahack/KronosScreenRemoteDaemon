@@ -38,24 +38,31 @@ prefix = r"""
 #define UNI_RING_MASK (UNI_RING_SIZE - 1)
 #define RC_WPOS 0x0c
 #define RC_RCUR0 0x10
+#define RC_RCOUNT 0x20
+#define RC_MAXREADERS 4
 #define DRAIN_EXTEND_MS 2000
 #define SYSEX_BUF_SIZE 4096
 #define SYSEX_FLUSH_AT 1024
-struct tapq {
-    unsigned long ringctl, buf;
-    uint32_t mask, cap, cursor;
-    int reader_idx;
-};
+""" + bridge[bridge.index("struct tapq {"):bridge.index("};", bridge.index("struct tapq {")) + 2] + r"""
 static struct tapq taps[6];
 static uint8_t uni_ring[UNI_RING_SIZE];
 static uint32_t uni_wpos, uni_rpos, uni_overflow;
 static int uni_tagged = 1, uni_fault;
 static int fail_read;
+static int tap_diag, diagnostic_reads, fail_diag;
 static unsigned long drain_until, jiffies;
 static unsigned long msecs_to_jiffies(unsigned long n) { return n; }
 static int time_after(unsigned long a, unsigned long b) { return a > b; }
 static int tap_read32(unsigned long addr, uint32_t *value) {
     memcpy(value, (void *)addr, 4); return 1;
+}
+static int tap_read8(unsigned long addr, uint8_t *value) {
+    diagnostic_reads++;
+    if (fail_diag) return 0;
+    memcpy(value, (void *)addr, 1); return 1;
+}
+static int tap_readn(unsigned long addr, void *value, size_t n) {
+    memcpy(value, (void *)addr, n); return 1;
 }
 static int probe_kernel_read(void *dst, const void *src, size_t n) {
     if (fail_read) return -1;
@@ -75,6 +82,15 @@ static struct midi_source_merge merge;
 static struct midi_source_records records;
 static struct midi_parser parser;
 static uint8_t ctl[2][64], queue[2][8192];
+
+static void diagnostic_sample(uint32_t wpos, uint32_t cursor, uint32_t native) {
+    taps[0].cursor = cursor;
+    memcpy(ctl[0] + RC_WPOS, &wpos, 4);
+    memcpy(ctl[0] + RC_RCUR0 + 4, &native, 4);
+    uni_wpos = uni_rpos = 0;
+    tap_drain_one(&taps[0]);
+    assert(!uni_fault);
+}
 
 static void emit(void *opaque, uint8_t byte) {
     parser_feed((struct midi_parser *)opaque, byte);
@@ -164,6 +180,40 @@ int main(int argc, char **argv) {
         tap_drain_one(&taps[0]);
         assert(uni_fault && uni_wpos == 0);
     }
+    fail_read = uni_fault = 0;
+    memset(&taps[0], 0, sizeof(taps[0]));
+    taps[0].ringctl = (unsigned long)ctl[0];
+    taps[0].buf = (unsigned long)queue[0];
+    taps[0].cap = 1024;
+    taps[0].mask = 1023;
+    ctl[0][RC_RCOUNT] = 2;
+    diagnostic_sample(512, 0, 512);
+    assert(!taps[0].diag_samples && !diagnostic_reads);
+    tap_diag = 1;
+    diagnostic_sample(512, 512, 512);
+    assert(!taps[0].diag_samples && !diagnostic_reads); /* idle stays cheap */
+    diagnostic_sample(1024, 0, 1024); /* tap holds full queue */
+    assert(taps[0].diag_peak == 1024 && taps[0].diag_full == 1);
+    assert(taps[0].diag_tap_worst == 1 && !taps[0].diag_native_peak);
+    diagnostic_sample(2048, 2000, 1024); /* native reader holds full queue */
+    assert(taps[0].diag_native_peak == 1024 && taps[0].diag_native_full == 1);
+    assert(taps[0].diag_native_worst == 1);
+    diagnostic_sample(4096, 4000, 4000);
+    assert(taps[0].diag_tied == 1 && taps[0].diag_samples == 3);
+    diagnostic_sample(32, UINT32_MAX - 31, UINT32_MAX - 15);
+    assert(taps[0].diag_samples == 4 && !taps[0].diag_invalid); /* wrap */
+    fail_diag = 1;
+    diagnostic_sample(128, 64, 128); /* diagnostics must not break capture */
+    assert(taps[0].diag_invalid == 1 && taps[0].cursor == 128);
+    fail_diag = 0;
+    diagnostic_sample(256, 128, 257); /* stale/reset native cursor */
+    assert(taps[0].diag_invalid == 2 && taps[0].diag_native_peak == 1024);
+    ctl[0][RC_RCOUNT] = 5; /* never probe past the native reader array */
+    diagnostic_sample(512, 256, 512);
+    assert(taps[0].diag_invalid == 3);
+    tap_diag = 0;
+    diagnostic_sample(768, 512, 768);
+    assert(taps[0].diag_samples == 7); /* disabling preserves counters */
     free(data);
     return 0;
 }

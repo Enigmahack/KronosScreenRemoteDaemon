@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise real TCP clients against the helper with a mocked tagged proc stream."""
 import os
+import errno
 import pathlib
 import socket
 import subprocess
@@ -17,7 +18,20 @@ mock = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 static int ring_fd = -1;
+int fstat(int fd, struct stat *st) {
+    static int (*real_fstat)(int, struct stat *);
+    if (getenv("MIDI_TEST_OLD_STAT")) { errno = EINVAL; return -1; }
+    if (!real_fstat) real_fstat = dlsym(RTLD_NEXT, "fstat");
+    return real_fstat(fd, st);
+}
+int fstat64(int fd, struct stat64 *st) {
+    static int (*real_fstat64)(int, struct stat64 *);
+    if (getenv("MIDI_TEST_OLD_STAT")) { errno = EINVAL; return -1; }
+    if (!real_fstat64) real_fstat64 = dlsym(RTLD_NEXT, "fstat64");
+    return real_fstat64(fd, st);
+}
 int open(const char *path, int flags, ...) {
     static int (*real_open)(const char *, int, ...);
     if (!real_open) real_open = dlsym(RTLD_NEXT, "open");
@@ -84,8 +98,10 @@ with tempfile.TemporaryDirectory(prefix="midi-tcp-integration-") as directory:
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
         port = reserve.getsockname()[1]
-    env = dict(os.environ, LD_PRELOAD=str(library), MIDI_TEST_FIFO=str(fifo))
-    process = subprocess.Popen([str(binary), "-s", "-p", str(port)], env=env,
+    env = dict(os.environ, LD_PRELOAD=str(library), MIDI_TEST_FIFO=str(fifo),
+               MIDI_TEST_OLD_STAT="1")
+    log = directory / "close.log"
+    process = subprocess.Popen([str(binary), "-s", "-p", str(port), "-l", str(log)], env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     writer = None
     try:
@@ -118,6 +134,9 @@ with tempfile.TemporaryDirectory(prefix="midi-tcp-integration-") as directory:
         os.write(writer, b"\xff")
         assert client.recv(1) == b"", "kernel capture loss must close client"
         client.close()
+        entries = log.read_text()
+        assert "reason=capture_framing" in entries
+        assert "reason=capture_read_error" in entries and f"errno={errno.EOVERFLOW}" in entries
         print("TCP source framing and failure recovery PASS")
     finally:
         if writer is not None:

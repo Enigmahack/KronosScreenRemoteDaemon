@@ -1,0 +1,24 @@
+# DIAGNOSTIC prototype - build on the build VM only; never insmod on hardware
+# without the gates in docs/MIDI_CAPTURE_CONTEXT.md.
+KDIR ?= /home/build/linux-kronos
+PWD  := $(shell pwd)
+MUSL_CC ?= /home/build/devroot/musl-i386/bin/musl-gcc
+
+all:
+	$(MAKE) -C $(KDIR) M=$(PWD) modules
+
+guard:
+	$(MUSL_CC) -static -O2 -Wall -Wextra -Werror mbo_boot_guard.c -o mbo_boot_guard
+
+test:
+	gcc -O2 -Wall -pthread mbo_test.c -o mbo_test && ./mbo_test
+	python3 test_wrappers.py
+	python3 test_quiescence.py
+	python3 test_stream_read.py
+	python3 test_lifecycle.py
+	python3 test_boot_guard.py -v
+	python3 -m unittest -v test_mbo_decode
+
+clean:
+	$(MAKE) -C $(KDIR) M=$(PWD) clean
+	rm -f mbo_test mbo_boot_guard

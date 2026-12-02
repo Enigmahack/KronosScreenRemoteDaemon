@@ -62,7 +62,9 @@ with tempfile.TemporaryDirectory(prefix="midi-single-client-") as directory:
     owner_r, owner_w = os.pipe()
     os.write(owner_w, b"\x00" * 4)
     env = dict(os.environ, LD_PRELOAD=str(library), MIDI_TEST_FIFO=str(fifo))
-    process = subprocess.Popen([str(binary), "-s", "-p", str(port), "-o", str(owner_r)],
+    log = directory / "close.log"
+    process = subprocess.Popen([str(binary), "-s", "-p", str(port), "-o", str(owner_r),
+                                "-l", str(log)],
                                env=env, pass_fds=(owner_r,), stdout=subprocess.DEVNULL,
                                stderr=subprocess.PIPE)
     os.close(owner_r)
@@ -134,6 +136,11 @@ with tempfile.TemporaryDirectory(prefix="midi-single-client-") as directory:
         closed(standalone)
         closed(internal)
         assert process.wait(timeout=3) == 0, "helper must stop if its owner pipe closes"
+        entries = log.read_text()
+        for reason in ("reject_occupied", "reject_owner", "owner_revoke",
+                       "recv_eof", "owner_pipe_invalid"):
+            assert f"reason={reason}" in entries, entries
+        assert "peer=127.0.0.2:" in entries and "sndbuf=" in entries and "outq=" in entries
         print("single MIDI client, internal capture and ownership transitions PASS")
     finally:
         for sock in sockets:

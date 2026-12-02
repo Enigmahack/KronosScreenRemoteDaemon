@@ -242,9 +242,15 @@ struct tapq {
     uint32_t      cap;       /* capacity                                */
     uint32_t      cursor;    /* our read cursor (mirrors ringCtl slot)  */
     int           reader_idx;/* our reader slot on this queue           */
+    uint32_t      diag_samples, diag_peak, diag_full, diag_over;
+    uint32_t      diag_native_peak, diag_native_full, diag_invalid;
+    uint32_t      diag_tap_worst, diag_native_worst, diag_tied;
 };
 static struct tapq taps[6];   /* shared q1,q2 + up to 4 per-port q3 */
 static int ntaps;             /* number of queues we successfully tapped */
+static int tap_diag;
+module_param(tap_diag, int, 0644);
+MODULE_PARM_DESC(tap_diag, "Sample reader backlog on nonempty drains (cumulative until queue rediscovery)");
 
 /* kptr_ok()/tap_read8/tap_read32/tap_readn from oa_safe.h. Macros over
  * oa_probe_* to avoid renaming every call site. probe_kernel_read/write guard
@@ -386,6 +392,7 @@ static int tap_claim_one(unsigned long portp, int qslot)
     }
 
     t = &taps[ntaps++];
+    memset(t, 0, sizeof(*t));
     t->ringctl    = qptr;
     t->buf        = qbuf;
     t->mask       = mask;
@@ -567,6 +574,9 @@ static void tap_release_reader(void)
 static void tap_drain_one(struct tapq *t)
 {
     uint32_t wpos, avail, space, used, take, done, header;
+    uint32_t readers[RC_MAXREADERS], sample_wpos, backlog, native_peak = 0;
+    uint8_t reader_count = 0;
+    int diagnostic = tap_diag, snapshot_ok = 0, i;
 
     if (!t->ringctl || t->reader_idx < 0 || !t->buf)
         return;
@@ -589,6 +599,38 @@ static void tap_drain_one(struct tapq *t)
     if (wpos == t->cursor)
         return;
     avail = wpos - t->cursor;
+    if (diagnostic) {
+        /* Idle adds no codec reads. Read cursors BEFORE a fresh wpos to avoid
+         * unsigned underflow from advancing native readers. This is not an
+         * atomic snapshot, nor a writer-rejection counter. */
+        snapshot_ok = tap_read8(t->ringctl + RC_RCOUNT, &reader_count) &&
+            reader_count <= RC_MAXREADERS && reader_count > t->reader_idx &&
+            tap_readn(t->ringctl + RC_RCUR0, readers, reader_count * sizeof(readers[0])) &&
+            tap_read32(t->ringctl + RC_WPOS, &sample_wpos);
+        backlog = snapshot_ok ? sample_wpos - t->cursor : avail;
+        t->diag_samples++;
+        if (backlog > t->diag_peak) t->diag_peak = backlog;
+        if (backlog >= t->cap) t->diag_full++;
+        if (backlog > t->cap) t->diag_over++;
+        if (snapshot_ok) {
+            for (i = 0; i < reader_count; i++) {
+                uint32_t native_backlog;
+                if (i == t->reader_idx) continue;
+                native_backlog = sample_wpos - readers[i];
+                if (native_backlog > t->cap) { snapshot_ok = 0; break; }
+                if (native_backlog > native_peak) native_peak = native_backlog;
+            }
+        }
+        if (!snapshot_ok) {
+            t->diag_invalid++;
+        } else {
+            if (native_peak > t->diag_native_peak) t->diag_native_peak = native_peak;
+            if (native_peak >= t->cap) t->diag_native_full++;
+            if (backlog > native_peak) t->diag_tap_worst++;
+            else if (backlog < native_peak) t->diag_native_worst++;
+            else t->diag_tied++;
+        }
+    }
     /* If we fell more than a full buffer behind, those bytes were already refused
      * by the writer; resync to the oldest still-valid data. */
     if (avail > t->cap) {
@@ -873,10 +915,10 @@ static int ports_read_proc(char *page, char **start, off_t off,
     int len = 0, i;
     len += sprintf(page + len, "out_ports=0x%lx ntaps=%d overflow=%u eva_ready=%d "
                    "inject_gated=%u inject_ok=%u inject_bytes=%u inject_first=0x%02x "
-                   "drain_open=%d\n",
+                   "drain_open=%d tap_diag=%d\n",
                    out_ports, ntaps, uni_overflow, eva_ready,
                    inject_gated, inject_ok, inject_bytes, inject_first,
-                   time_before(jiffies, drain_until) ? 1 : 0);
+                   time_before(jiffies, drain_until) ? 1 : 0, tap_diag);
     for (i = 0; i < ntaps; i++) {
         struct tapq *t = &taps[i];
         uint8_t rc = 0;
@@ -888,8 +930,13 @@ static int ports_read_proc(char *page, char **start, off_t off,
             tap_read32(t->ringctl + RC_WPOS, &wpos);
         }
         len += sprintf(page + len,
-                       "tap[%d] ringctl=0x%lx buf=0x%lx cap=%u readerIdx=%d wpos=%u cursor=%u readers=%u\n",
-                       i, t->ringctl, t->buf, t->cap, t->reader_idx, wpos, t->cursor, rc);
+                       "tap[%d] ringctl=0x%lx buf=0x%lx cap=%u readerIdx=%d wpos=%u cursor=%u readers=%u "
+                       "samples=%u peak=%u full=%u over=%u native_peak=%u native_full=%u "
+                       "tap_worst=%u native_worst=%u tied=%u diag_invalid=%u\n",
+                       i, t->ringctl, t->buf, t->cap, t->reader_idx, wpos, t->cursor, rc,
+                       t->diag_samples, t->diag_peak, t->diag_full, t->diag_over,
+                       t->diag_native_peak, t->diag_native_full, t->diag_tap_worst,
+                       t->diag_native_worst, t->diag_tied, t->diag_invalid);
     }
     if (ntaps == 0)
         len += sprintf(page + len, "(no tap active - port unresolved or all queues full)\n");

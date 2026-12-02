@@ -15,13 +15,15 @@
  * screenremote supplies its current stream owner, only that host may connect
  * externally; a new stream owner revokes a different external MIDI client.
  *
- * Usage: midi_tcp [-p port] [-d] [-s] [-o owner_fd]
+ * Usage: midi_tcp [-p port] [-d] [-s] [-o owner_fd] [-l log_path]
  *   -p port  TCP port (default 9875)
  *   -d       debug output
  *   -s       don't daemonize
  *   -o fd    read stream-owner IPv4 addresses from this inherited pipe
+ *   -l path  close-reason log (default /korg/rw/tmp/midi_tcp.log; empty disables)
  */
 
+#define _LARGEFILE64_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +36,11 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdint.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <arpa/inet.h>
 #include "midi_source_merge.h"
 
 #ifndef SO_SNDBUFFORCE
@@ -62,6 +69,89 @@ static int client_fds[MAX_CLIENTS];
 static uint32_t client_ips[MAX_CLIENTS];
 static int num_clients = 0;
 static int midi_fd = -1;
+static const char *close_log_path = "/korg/rw/tmp/midi_tcp.log";
+
+/* Two bounded files, no payloads, flushes or per-drain logging. File errors
+ * must not stop MIDI. O_NONBLOCK/O_NOFOLLOW also reject FIFOs and symlinks. */
+#define CLOSE_LOG_LIMIT (1024 * 1024)
+static int close_log_stat(int fd, struct stat64 *st)
+{
+#if defined(__i386__) && defined(SYS_fstat64)
+    /* Modern glibc fstat fails with EINVAL on the 2.6.32 target. Use its
+     * native stat64 syscall rather than libc's newer-kernel emulation. */
+    return syscall(SYS_fstat64, fd, st);
+#else
+    return fstat64(fd, st);
+#endif
+}
+
+static void log_client_close(int fd, int slot, const char *reason,
+                             int requested, ssize_t result, int error)
+{
+    int saved_errno = errno, log_fd, queued = -1, sndbuf = -1;
+    struct sockaddr_in peer;
+    socklen_t size = sizeof(peer);
+    struct stat64 st;
+    struct timespec mono;
+    char ip[INET_ADDRSTRLEN] = "unknown", line[384], backup[4096];
+    unsigned int port = 0;
+    int len;
+    if (!close_log_path || !*close_log_path)
+        return;
+    if (getpeername(fd, (struct sockaddr *)&peer, &size) == 0) {
+        inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
+        port = ntohs(peer.sin_port);
+    }
+    ioctl(fd, TIOCOUTQ, &queued);
+    size = sizeof(sndbuf);
+    getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, &size);
+    mono.tv_sec = mono.tv_nsec = 0;
+    clock_gettime(CLOCK_MONOTONIC, &mono);
+    len = snprintf(line, sizeof(line),
+        "time=%ld mono=%ld.%03ld pid=%ld slot=%d peer=%s:%u reason=%s "
+        "requested=%d result=%ld errno=%d outq=%d sndbuf=%d\n",
+        (long)time(NULL), (long)mono.tv_sec, mono.tv_nsec / 1000000,
+        (long)getpid(), slot, ip, port, reason, requested, (long)result,
+        error, queued, sndbuf);
+    log_fd = open(close_log_path, O_WRONLY | O_APPEND | O_CREAT |
+                  O_NONBLOCK | O_NOFOLLOW, 0600);
+    if (log_fd < 0) goto done;
+    if (close_log_stat(log_fd, &st) < 0 || !S_ISREG(st.st_mode) ||
+            st.st_uid != geteuid() || st.st_nlink != 1) {
+        close(log_fd);
+        goto done;
+    }
+    if (st.st_size + len > CLOSE_LOG_LIMIT) {
+        close(log_fd);
+        if (snprintf(backup, sizeof(backup), "%s.1", close_log_path) >= (int)sizeof(backup) ||
+                rename(close_log_path, backup) < 0)
+            goto done;
+        log_fd = open(close_log_path, O_WRONLY | O_APPEND | O_CREAT |
+                      O_NONBLOCK | O_NOFOLLOW, 0600);
+        if (log_fd < 0) goto done;
+        if (close_log_stat(log_fd, &st) < 0 || !S_ISREG(st.st_mode) ||
+                st.st_uid != geteuid() || st.st_nlink != 1 ||
+                st.st_size + len > CLOSE_LOG_LIMIT) {
+            close(log_fd);
+            goto done;
+        }
+    }
+    if (len > 0 && len < (int)sizeof(line))
+        (void)write(log_fd, line, (size_t)len);
+    close(log_fd);
+done:
+    errno = saved_errno;
+}
+
+static void close_client(int slot, const char *reason, int requested,
+                          ssize_t result, int error)
+{
+    if (client_fds[slot] < 0) return;
+    log_client_close(client_fds[slot], slot, reason, requested, result, error);
+    close(client_fds[slot]);
+    client_fds[slot] = -1;
+    if (num_clients > 0) num_clients--;
+}
 
 static void broadcast(const uint8_t *buf, int len)
 {
@@ -77,9 +167,8 @@ static void broadcast(const uint8_t *buf, int len)
              * drain waiting for it, so drop the client instead of silently corrupting
              * it; it can reconnect and re-request.  (The 256 KB SO_SNDBUFFORCE buffer
              * absorbs momentary stalls, so reaching here means a sustained stall.) */
-            close(client_fds[i]);
-            client_fds[i] = -1;
-            if (num_clients > 0) num_clients--;
+            close_client(i, n < 0 ? "send_error" : "send_short", len, n,
+                         n < 0 ? errno : 0);
         }
     }
 }
@@ -331,6 +420,8 @@ int main(int argc, char *argv[]) {
     uint32_t owner_ip = 0;
     struct sockaddr_in addr;
     struct midi_out_reader midi_out;
+    const char *exit_reason = "shutdown_signal";
+    int exit_error = 0;
 
     /* CPU placement is INHERITED from screenremote across fork+exec and must
      * not be set here. screenremote's pick_cpu_affinity() derives the mask from
@@ -342,12 +433,13 @@ int main(int argc, char *argv[]) {
     int discard_after_fault = 0;
     uint8_t buf[4096];
 
-    while ((opt = getopt(argc, argv, "p:dso:")) != -1) {
+    while ((opt = getopt(argc, argv, "p:dso:l:")) != -1) {
         switch (opt) {
         case 'p': port = atoi(optarg); break;
         case 'd': debug = 1; break;
         case 's': foreground = 1; break;
         case 'o': owner_fd = atoi(optarg); break;
+        case 'l': close_log_path = optarg; break;
         }
     }
 
@@ -446,6 +538,8 @@ int main(int argc, char *argv[]) {
         int ret = select(maxfd + 1, &rfds, NULL, NULL, &tv);
         if (ret < 0) {
             if (errno == EINTR) continue;
+            exit_reason = "select_error";
+            exit_error = errno;
             break;
         }
 
@@ -458,9 +552,7 @@ int main(int argc, char *argv[]) {
                 changed = 1;
                 if (owner_ip != 0 && client_fds[EXTERNAL_CLIENT] >= 0 &&
                         client_ips[EXTERNAL_CLIENT] != owner_ip) {
-                    close(client_fds[EXTERNAL_CLIENT]);
-                    client_fds[EXTERNAL_CLIENT] = -1;
-                    num_clients--;
+                    close_client(EXTERNAL_CLIENT, "owner_revoke", 0, 0, 0);
                     if (num_clients == 0 && midi_fd >= 0) {
                         close(midi_fd);
                         midi_fd = -1;
@@ -469,7 +561,8 @@ int main(int argc, char *argv[]) {
             }
             if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
                     n > 0) {
-                fprintf(stderr, "midi_tcp: owner pipe closed or invalid\n");
+                exit_reason = "owner_pipe_invalid";
+                exit_error = n < 0 ? errno : 0;
                 break;
             }
             if (changed) {
@@ -489,8 +582,9 @@ int main(int argc, char *argv[]) {
                 if (client_fds[slot] >= 0 ||
                         (slot == EXTERNAL_CLIENT && owner_ip != 0 &&
                          caddr.sin_addr.s_addr != owner_ip)) {
+                    log_client_close(new_fd, slot, client_fds[slot] >= 0 ?
+                                     "reject_occupied" : "reject_owner", 0, 0, 0);
                     close(new_fd);
-                    if (debug) fprintf(stderr, "MIDI client rejected\n");
                 } else {
                     int nodelay = 1;
                     setsockopt(new_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
@@ -536,12 +630,8 @@ int main(int argc, char *argv[]) {
             if (n < 0 && errno == EINTR)
                 continue;   /* signal mid-recv - retry next loop iteration */
             if (n <= 0) {
-                if (debug)
-                    fprintf(stderr, "client[%d] disconnected (total=%d)\n",
-                            i, num_clients - 1);
-                close(client_fds[i]);
-                client_fds[i] = -1;
-                num_clients--;
+                close_client(i, n == 0 ? "recv_eof" : "recv_error",
+                             sizeof(buf), n, n < 0 ? errno : 0);
                 if (num_clients == 0 && midi_fd >= 0) {
                     close(midi_fd);
                     midi_fd = -1;
@@ -573,7 +663,7 @@ int main(int argc, char *argv[]) {
         /* Outbound MIDI from Kronos -> parse -> broadcast to all clients. */
         if (num_clients > 0 || discard_after_fault) {
             int n = read_midi_out(&midi_out, buf, sizeof(buf));
-            int j, capture_fault = 0;
+            int j, capture_fault = 0, capture_error = n < 0 ? errno : 0;
             parser.saw_sysex = 0;
             if (num_clients > 0 && midi_out.tagged) {
                 if (n < 0 && errno != EINTR && errno != EAGAIN)
@@ -589,12 +679,9 @@ int main(int argc, char *argv[]) {
                 reset_midi_out(&midi_out);
             }
             if (capture_fault) {
-                fprintf(stderr, "midi_tcp: MIDI source capture failed; disconnecting clients\n");
                 for (j = 0; j < MAX_CLIENTS; j++) {
-                    if (client_fds[j] >= 0) {
-                        close(client_fds[j]);
-                        client_fds[j] = -1;
-                    }
+                    close_client(j, n < 0 ? "capture_read_error" : "capture_framing",
+                                 sizeof(buf), n, capture_error);
                 }
                 num_clients = 0;
                 if (midi_fd >= 0) { close(midi_fd); midi_fd = -1; }
@@ -618,9 +705,9 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    if (midi_out.ring_fd >= 0) close(midi_out.ring_fd);
     for (i = 0; i < MAX_CLIENTS; i++)
-        if (client_fds[i] >= 0) close(client_fds[i]);
+        close_client(i, exit_reason, 0, 0, exit_error);
+    if (midi_out.ring_fd >= 0) close(midi_out.ring_fd);
     if (midi_fd >= 0) close(midi_fd);
     close(server_fd);
     fprintf(stderr, "midi_tcp: shutdown\n");
